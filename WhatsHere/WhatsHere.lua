@@ -35,21 +35,59 @@ for line, s in pairs(SKILLS) do
     if s.sub then SUB_TO_SKILL[s.sub] = line end
 end
 
+-- Shopping categories: a favourite that always means "the best one I can use at my level".
+-- Ammo is told apart by item class; QuestieDB has no food/drink type, so those are listed by id
+-- (the standard vendor food and water, one item per kind and level band).
+local PROJECTILE_CLASS = 6
+local CATEGORIES = {
+    { key = "arrows", label = "Arrows", words = { "arrows", "ammo", "ammunition", "quiver" }, class = PROJECTILE_CLASS, sub = 2 },
+    { key = "bullets", label = "Bullets", words = { "bullets", "shots", "ammo", "ammunition" }, class = PROJECTILE_CLASS, sub = 3 },
+    { key = "drink", label = "Drink", words = { "drink", "water", "mana" },
+        ids = { 159, 1179, 1205, 1708, 1645, 8766 } },
+    { key = "food", label = "Food", words = { "food", "bread", "meat", "cheese", "fruit", "fish", "mushroom" },
+        ids = { 4540, 4541, 4542, 4544, 4601, 8950, 117, 2287, 3770, 3771, 4599, 8952, 2070, 414, 422, 1707, 3927,
+            8932, 4536, 4537, 4538, 4539, 4602, 8953, 787, 4592, 4593, 4594, 21552, 8957, 4604, 4605, 4606, 4607, 4608, 8948 } },
+}
+local CATEGORY = {}
+for _, c in ipairs(CATEGORIES) do CATEGORY[c.key] = c end
+local STAR = "|TInterface\\TargetingFrame\\UI-RaidTargetingIcon_1:13|t"
+
+-- NPC services you can search for ("stable", "inn", …): QuestieDB npcFlags (classic values).
+local TRACK = "Interface\\Minimap\\Tracking\\"
+local SERVICES = {
+    { key = "stable", label = "Stable Master", flag = 8192, icon = TRACK .. "StableMaster",
+        words = { "stable master", "stablemaster", "pet stable" } },
+    { key = "inn", label = "Innkeeper", flag = 128, icon = TRACK .. "Innkeeper", words = { "innkeeper", "hearthstone" } },
+    { key = "flight", label = "Flight Master", flag = 8, icon = TRACK .. "FlightMaster",
+        words = { "flight master", "flightmaster", "taxi", "gryphon", "wind rider", "hippogryph" } },
+    { key = "repair", label = "Repair", flag = 16384, icon = TRACK .. "Repair", words = { "repair" } },
+    { key = "bank", label = "Banker", flag = 256, icon = TRACK .. "Banker", words = { "banker" } },
+    { key = "auction", label = "Auctioneer", flag = 4096, icon = TRACK .. "Auctioneer", words = { "auctioneer", "auction house" } },
+}
+local SERVICE = {}
+for _, sv in ipairs(SERVICES) do SERVICE[sv.key] = sv end
+-- Short words that must be typed in full ("inn" would otherwise match "innkeeper" only as a prefix anyway).
+local SERVICE_EXACT = { inn = "inn", ah = "auction", bank = "bank", fly = "flight", stable = "stable", stables = "stable" }
+local MAX_RESULTS = 30
+
 local db
-local charDb = { saved = {} } -- per character (WhatsHereCharDB)
+local charDb = { saved = {}, favs = {} } -- per character (WhatsHereCharDB)
 -- /wh perf: where the time goes (cheap counters, always on)
 local perf = { n = 0, total = 0, max = 0, t = {}, c = {}, ev = {} }
 local function PerfAdd(key, ms) perf.t[key] = (perf.t[key] or 0) + ms end
 local function PerfCount(key) perf.c[key] = (perf.c[key] or 0) + 1 end
 local playerFaction = "A"
 local zones = { areaToUi = {}, uiToArea = {}, parent = {} }
-local index = { state = "waiting", trainers = {}, vendors = {} }
+local index = { state = "waiting", trainers = {}, vendors = {}, goods = {}, goodsById = {}, services = {} }
+local query = "" -- search text, lower case
 local mySkills = {}
 local npcCache, objCache, knownCache = {}, {}, {}
 local zoneCache = {}
 local rows, model, offset = {}, {}, 0
 local frame
 local Refresh
+local LearnStock, ApplyAllStock -- vendor stock seen at merchants, defined with the search
+local PlaceTitle, IsSide -- window layout helpers, defined with the window
 
 local function Print(msg)
     DEFAULT_CHAT_FRAME:AddMessage("|cff33ff99What's Here|r: " .. msg)
@@ -160,6 +198,18 @@ local function BuildIndex()
         for i = 1, #ids do
             local id = ids[i]
             local flags = N.npcFlags(id)
+            if flags and flags > 0 then
+                for _, sv in ipairs(SERVICES) do
+                    if band(flags, sv.flag) ~= 0 then
+                        local list = index.services[sv.key]
+                        if not list then
+                            list = {}
+                            index.services[sv.key] = list
+                        end
+                        list[#list + 1] = id
+                    end
+                end
+            end
             if flags and band(flags, TRAINER_FLAG) ~= 0 then
                 local sub = N.subName(id)
                 local line = sub and MatchSkill(sub)
@@ -170,9 +220,21 @@ local function BuildIndex()
         ids = I.GetAllIds()
         for i = 1, #ids do
             local id = ids[i]
-            if I.class(id) == RECIPE_CLASS then
+            local class = I.class(id)
+            local vendors = I.vendors(id)
+            if vendors and #vendors > 0 then
+                -- Everything an NPC sells, for the search and the shopping list.
+                local name = I.name(id)
+                if name then
+                    local g = { id = id, name = name, lname = name:lower(), class = class, sub = I.subClass(id),
+                        req = I.requiredLevel(id) or 0, ilvl = I.itemLevel(id) or 0, v = vendors }
+                    index.goods[#index.goods + 1] = g
+                    index.goodsById[id] = g
+                end
+            end
+            if class == RECIPE_CLASS then
                 local line = SUB_TO_SKILL[I.subClass(id) or -1]
-                local vendors = line and I.vendors(id)
+                if not line then vendors = nil end
                 if vendors and #vendors > 0 then
                     local spell = I.teachesSpell(id)
                     local rec = { id = id, skill = line, spell = (spell and spell > 0) and spell or nil, name = I.name(id) }
@@ -203,6 +265,7 @@ local function BuildIndex()
             end
             if coroutine.status(co) == "dead" then
                 index.state = "ready"
+                ApplyAllStock()
                 self:SetScript("OnUpdate", nil)
                 wipe(zoneCache)
                 Refresh()
@@ -588,6 +651,18 @@ local function ItemName(r)
     return n or r.name or ("Item " .. r.id)
 end
 
+local function ItemIcon(id)
+    if C_Item and C_Item.GetItemIconByID then return C_Item.GetItemIconByID(id) end
+    return GetItemIcon and GetItemIcon(id)
+end
+
+local function ItemColor(id)
+    local q = id and C_Item and C_Item.GetItemQualityByID and C_Item.GetItemQualityByID(id)
+    local c = q and ITEM_QUALITY_COLORS and ITEM_QUALITY_COLORS[q]
+    if c and c.hex then return c.hex end
+    return "|cffffffff"
+end
+
 local function ByDistance(a, b)
     if (a.loc.dist or huge) ~= (b.loc.dist or huge) then return (a.loc.dist or huge) < (b.loc.dist or huge) end
     return a.name < b.name
@@ -687,14 +762,77 @@ local function NaowhRecipe(itemId)
 end
 
 local function VendorPrice(nr, vendorId)
+    local any
     for _, v in ipairs(nr and nr.vendors or {}) do
         if v[1] == vendorId then return v[7] end
+        any = any or v[7]
+    end
+    return any -- recipes cost the same at every vendor that sells them
+end
+
+-- Recipe price: exact when seen at a merchant (saved account-wide) or listed by Naowh;
+-- otherwise estimated from the item's sell price (vendors charge four times it).
+local function RecipePrice(itemId, nr, vendorId)
+    local seen = db.prices and db.prices[itemId]
+    if seen then return seen, false end
+    local listed = VendorPrice(nr, vendorId)
+    if listed then return listed, false end
+    local sell = C_Item and C_Item.GetItemInfo and select(11, C_Item.GetItemInfo(itemId))
+    if not sell and GetItemInfo then sell = select(11, GetItemInfo(itemId)) end
+    if sell and sell > 0 then return sell * 4, true end
+end
+
+-- Remember what the open merchant charges for recipes (exact, incl. reputation discount).
+local function MerchantNpcId()
+    local guid = UnitGUID and UnitGUID("npc")
+    if not guid then return nil end
+    local kind, _, _, _, _, id = strsplit("-", guid)
+    if kind == "Creature" then return tonumber(id) end
+end
+
+local function ScanMerchant()
+    local n = GetMerchantNumItems and GetMerchantNumItems() or 0
+    local stock = {}
+    for i = 1, n do
+        local id = GetMerchantItemID and GetMerchantItemID(i)
+        if id then stock[id] = true end
+        local instant = (C_Item and C_Item.GetItemInfoInstant) or GetItemInfoInstant
+        local classID = id and instant and select(6, instant(id))
+        if classID == RECIPE_CLASS then
+            local price, quantity
+            if C_MerchantFrame and C_MerchantFrame.GetItemInfo then
+                local info = C_MerchantFrame.GetItemInfo(i)
+                price, quantity = info and info.price, info and info.stackCount
+            elseif GetMerchantItemInfo then
+                local _, _, p, q = GetMerchantItemInfo(i)
+                price, quantity = p, q
+            end
+            if price and price > 0 then db.prices[id] = math.floor(price / math.max(quantity or 1, 1) + 0.5) end
+        end
+    end
+    -- What this vendor really sells overrides QuestieDB (which lists some vendors wrongly).
+    local npc = MerchantNpcId()
+    if npc and n > 0 and next(stock) then
+        local st = db.stock[npc] or {} -- merged: a sold-out limited item may be missing on one visit
+        for id in pairs(stock) do st[id] = true end
+        db.stock[npc] = st
+        LearnStock(npc, st)
     end
 end
 
 local function Money(copper)
     if GetCoinTextureString then return GetCoinTextureString(copper) end
     return ("%dg %ds %dc"):format(copper / 10000, (copper / 100) % 100, copper % 100)
+end
+
+-- Compact coloured price for list rows: "1g 50s", "75s", "40c".
+local function ShortMoney(copper)
+    local g, sv, c = math.floor(copper / 10000), math.floor(copper / 100) % 100, copper % 100
+    local parts = {}
+    if g > 0 then parts[#parts + 1] = "|cffffd700" .. g .. "g|r" end
+    if sv > 0 then parts[#parts + 1] = "|cffc7c7cf" .. sv .. "s|r" end
+    if c > 0 or #parts == 0 then parts[#parts + 1] = "|cffeda55f" .. c .. "c|r" end
+    return table.concat(parts, " ")
 end
 
 local function RankTitle(line, r)
@@ -731,7 +869,9 @@ local function CollectZone(cur)
             end
             if learnable and not known then
                 recipes[#recipes + 1] = { id = r.id, skill = r.skill, name = name, req = nr and nr.skill,
-                    price = VendorPrice(nr, v.npc.id) }
+                    price = nil, approx = nil }
+                local rec = recipes[#recipes]
+                rec.price, rec.approx = RecipePrice(r.id, nr, v.npc.id)
             end
         end
         local loc = #recipes > 0 and BestSpawn(v.npc.spawns, cur, nil, true)
@@ -743,6 +883,365 @@ local function CollectZone(cur)
     table.sort(trainers, ByDistance)
     table.sort(vendors, ByDistance)
     return trainers, vendors
+end
+
+----------------------------------------------------------------------------------------------
+-- Vendor search and shopping list
+----------------------------------------------------------------------------------------------
+
+-- a before b: a known distance (same continent) first, then the current zone, then anything.
+local function Closer(a, b)
+    if not b then return true end
+    if not a then return false end
+    if (a.dist ~= nil) ~= (b.dist ~= nil) then return a.dist ~= nil end
+    if a.dist then return a.dist < b.dist end
+    if a.here ~= b.here then return a.here and true or false end
+    return false
+end
+
+-- Nearest spawn of an NPC, measured across zone borders on the same continent.
+local function NearSpawn(spawns, cur)
+    if type(spawns) ~= "table" then return nil end
+    local best
+    for area, coords in pairs(spawns) do
+        local ui = AreaUi(area)
+        if ui and type(coords) == "table" then
+            for _, c in ipairs(coords) do
+                local x, y = c[1], c[2]
+                if x and y and x >= 0 and y >= 0 then
+                    local d = Distance(cur, ui, x, y)
+                    local here = InZone(area, cur)
+                    if not best or (d and (not best.dist or d < best.dist)) or (not d and not best.dist and here and not best.here) then
+                        best = { area = area, ui = ui, x = x, y = y, dist = d, here = here }
+                    end
+                end
+            end
+        end
+    end
+    return best
+end
+
+-- Seen at the merchant: true = sells it, false = doesn't, nil = never opened that vendor.
+local function SeenSelling(vid, itemId)
+    local st = itemId and db.stock[vid]
+    if not st then return nil end
+    return st[itemId] == true
+end
+
+-- Friendly vendors of an item with their nearest spawn, nearest first (limit = how many).
+local function VendorsOf(g, cur, limit)
+    local out = {}
+    for _, vid in ipairs(g.v) do
+        local n = NpcInfo(vid)
+        if Friendly(n) and SeenSelling(vid, g.id) ~= false then
+            local loc = NearSpawn(n.spawns, cur)
+            if loc then out[#out + 1] = { npc = n, loc = loc } end
+        end
+    end
+    table.sort(out, function(a, b)
+        if Closer(a.loc, b.loc) and not Closer(b.loc, a.loc) then return true end
+        if Closer(b.loc, a.loc) and not Closer(a.loc, b.loc) then return false end
+        return a.npc.name < b.npc.name
+    end)
+    if limit then
+        for i = #out, limit + 1, -1 do out[i] = nil end
+    end
+    return out
+end
+
+local function HereCount(list)
+    local c = 0
+    for _, v in ipairs(list) do
+        if v.loc.here then c = c + 1 end
+    end
+    return c
+end
+
+local function NearestVendor(g, cur)
+    local best, bestLoc
+    for _, vid in ipairs(g.v) do
+        local n = NpcInfo(vid)
+        if Friendly(n) and SeenSelling(vid, g.id) ~= false then
+            local loc = NearSpawn(n.spawns, cur)
+            if loc and Closer(loc, bestLoc) and not Closer(bestLoc, loc) then best, bestLoc = n, loc end
+        end
+    end
+    return best, bestLoc
+end
+
+local catItems = {}
+local searchCache = { text = nil, list = nil, more = 0 }
+
+-- Add a vendor seen selling items QuestieDB doesn't credit it with (new item entries if needed).
+LearnStock = function(npc, stock)
+    if index.state ~= "ready" then return end
+    local changed = false
+    for itemId in pairs(stock) do
+        local g = index.goodsById[itemId]
+        if not g then
+            local name = LQ.Item.name(itemId)
+            if name then
+                g = { id = itemId, name = name, lname = name:lower(), class = LQ.Item.class(itemId),
+                    sub = LQ.Item.subClass(itemId), req = LQ.Item.requiredLevel(itemId) or 0,
+                    ilvl = LQ.Item.itemLevel(itemId) or 0, v = {} }
+                index.goods[#index.goods + 1] = g
+                index.goodsById[itemId] = g
+            end
+        end
+        if g then
+            local found = false
+            for _, v in ipairs(g.v) do
+                if v == npc then
+                    found = true
+                    break
+                end
+            end
+            if not found then
+                local v = { unpack(g.v) } -- QuestieDB's own table stays untouched
+                v[#v + 1] = npc
+                g.v = v
+                changed = true
+            end
+        end
+    end
+    if changed then
+        wipe(catItems)
+        searchCache.text = nil
+    end
+end
+
+ApplyAllStock = function()
+    for npc, stock in pairs(db.stock) do LearnStock(npc, stock) end
+end
+local function CategoryItems(cat)
+    local list = catItems[cat.key]
+    if list then return list end
+    list = {}
+    if cat.ids then
+        for _, id in ipairs(cat.ids) do
+            if index.goodsById[id] then list[#list + 1] = index.goodsById[id] end
+        end
+    else
+        for _, g in ipairs(index.goods) do
+            if g.class == cat.class and g.sub == cat.sub then list[#list + 1] = g end
+        end
+    end
+    table.sort(list, function(a, b)
+        if a.req ~= b.req then return a.req > b.req end
+        return a.ilvl > b.ilvl
+    end)
+    catItems[cat.key] = list
+    return list
+end
+
+-- Best item of a category for your level, bought at the nearest vendor. Level bands go from the
+-- best down; a band only sold far away (another continent) gives way to the next one that is
+-- sold on this continent, so the pick stays practical.
+local function BestInCategory(cat, cur)
+    local level = UnitLevel and UnitLevel("player") or 60
+    local list = CategoryItems(cat)
+    local first
+    local i = 1
+    while i <= #list do
+        local band_ = list[i].req
+        local bestG, bestN, bestLoc
+        while i <= #list and list[i].req == band_ do
+            local g = list[i]
+            if g.req <= level then
+                local n, loc = NearestVendor(g, cur)
+                if n and Closer(loc, bestLoc) and not Closer(bestLoc, loc) then bestG, bestN, bestLoc = g, n, loc end
+            end
+            i = i + 1
+        end
+        if bestG then
+            if bestLoc.dist or bestLoc.here then return bestG, bestN, bestLoc end
+            first = first or { bestG, bestN, bestLoc }
+        end
+    end
+    if first then return first[1], first[2], first[3] end
+end
+
+local function FavIndex(kind, key)
+    for i, f in ipairs(charDb.favs) do
+        if f[kind] == key then return i end
+    end
+end
+
+local function FavKey(e)
+    if e.svc then return "svc", e.svc.key end
+    if e.cat then return "cat", e.cat.key end
+    return "item", e.id
+end
+
+local function ToggleFav(e)
+    local kind, key = FavKey(e)
+    local i = FavIndex(kind, key)
+    local label = (e.svc and ("nearest " .. e.svc.label:lower())) or (e.cat and ("best " .. e.cat.label:lower() .. " for your level")) or e.name
+    if i then
+        table.remove(charDb.favs, i)
+        Print("removed from Shopping: " .. label)
+    else
+        charDb.favs[#charDb.favs + 1] = { [kind] = key }
+        Print("added to Shopping: " .. label)
+    end
+end
+
+-- Nearest friendly NPC offering a service; `good` lets the tooltip list the others.
+local function ServiceEntry(sv, cur)
+    local good = { v = index.services[sv.key] or {} }
+    local list = VendorsOf(good, cur)
+    local first = list[1]
+    local n, loc = first and first.npc, first and first.loc
+    if loc then loc.zoneName = ZoneName(loc.ui) end
+    return { kind = "npc", svc = sv, name = n and n.name or sv.label, who = n and n.name, sub = n and n.sub,
+        loc = loc, good = good, fav = FavIndex("svc", sv.key) ~= nil, sellers = list, hereCount = HereCount(list) }
+end
+
+-- Clicked item/service rows fold out every vendor in this zone (or the nearest few elsewhere).
+local expanded = {}
+local MAX_SELLERS = 20
+local function ExpandKey(e)
+    if e.svc then return "svc:" .. e.svc.key end
+    if e.cat then return "cat:" .. e.cat.key end
+    return "item:" .. tostring(e.id)
+end
+
+local function AddWithSellers(e)
+    model[#model + 1] = e
+    if not (e.sellers and expanded[ExpandKey(e)]) then return end
+    local n = 0
+    for _, v in ipairs(e.sellers) do
+        if e.hereCount > 0 and not v.loc.here then break end -- sorted nearest first: here ones come first
+        if n >= (e.hereCount > 0 and MAX_SELLERS or 5) then break end
+        n = n + 1
+        v.loc.zoneName = v.loc.zoneName or ZoneName(v.loc.ui)
+        model[#model + 1] = { kind = "seller", name = v.npc.name, sub = v.npc.sub, who = v.npc.name, loc = v.loc,
+            checked = e.id and SeenSelling(v.npc.id, e.id) == true, first = n == 1 }
+    end
+end
+
+local function MatchServices(text)
+    local out, seen = {}, {}
+    local exact = SERVICE_EXACT[text]
+    if exact then
+        out[1], seen[exact] = SERVICE[exact], true
+    end
+    if #text >= 3 then
+        for _, sv in ipairs(SERVICES) do
+            if not seen[sv.key] then
+                for _, w in ipairs(sv.words) do
+                    if w:sub(1, #text) == text or text:sub(1, #w) == w then
+                        out[#out + 1], seen[sv.key] = sv, true
+                        break
+                    end
+                end
+            end
+        end
+    end
+    return out
+end
+
+local function ItemCount(id)
+    if C_Item and C_Item.GetItemCount then return C_Item.GetItemCount(id) or 0 end
+    return GetItemCount and GetItemCount(id) or 0
+end
+
+local function ItemEntry(g, cur, cat)
+    local list = VendorsOf(g, cur)
+    local first = list[1]
+    local n, loc = first and first.npc, first and first.loc
+    if loc then loc.zoneName = ZoneName(loc.ui) end
+    local e = { kind = "item", id = g.id, name = ItemName(g), req = g.req, who = n and n.name, sub = n and n.sub,
+        loc = loc, good = g, cat = cat, count = ItemCount(g.id), sellers = list, hereCount = HereCount(list) }
+    e.fav = FavIndex(cat and "cat" or "item", cat and cat.key or g.id) ~= nil
+    return e
+end
+
+local function CategoryEntry(cat, cur)
+    local g = BestInCategory(cat, cur)
+    if not g then return { kind = "item", cat = cat, name = cat.label, fav = FavIndex("cat", cat.key) ~= nil } end
+    return ItemEntry(g, cur, cat)
+end
+
+local function CollectShopping(cur)
+    local out = {}
+    for _, f in ipairs(charDb.favs) do
+        if f.svc and SERVICE[f.svc] then
+            out[#out + 1] = ServiceEntry(SERVICE[f.svc], cur)
+        elseif f.cat and CATEGORY[f.cat] then
+            out[#out + 1] = CategoryEntry(CATEGORY[f.cat], cur)
+        elseif f.item and index.goodsById[f.item] then
+            out[#out + 1] = ItemEntry(index.goodsById[f.item], cur)
+        end
+    end
+    return out
+end
+
+-- Item matches for the search text, best names first (cached per text; vendors looked up live).
+local function SearchItems(text)
+    if searchCache.text == text then return searchCache.list, searchCache.more end
+    local words = {}
+    for w in text:gmatch("%S+") do words[#words + 1] = w end
+    if #words == 0 then return {}, 0 end
+    local wordStart = "%f[%w]" .. words[1]:gsub("%p", "%%%0")
+    local hits, names = {}, {}
+    for _, g in ipairs(index.goods) do
+        local ok = not names[g.lname] -- one row per name (some items exist under several ids)
+        for _, w in ipairs(words) do
+            if not g.lname:find(w, 1, true) then
+                ok = false
+                break
+            end
+        end
+        if ok then
+            local rank = 2
+            if g.lname:sub(1, #text) == text then
+                rank = 0
+            elseif g.lname:find(wordStart) then
+                rank = 1
+            end
+            hits[#hits + 1] = { g = g, rank = rank }
+            names[g.lname] = true
+        end
+    end
+    table.sort(hits, function(a, b)
+        if a.rank ~= b.rank then return a.rank < b.rank end
+        local ar, br = a.g.class == RECIPE_CLASS, b.g.class == RECIPE_CLASS
+        if ar ~= br then return br end -- the thing itself before recipes for it
+        if a.g.req ~= b.g.req then return a.g.req < b.g.req end
+        return a.g.name < b.g.name
+    end)
+    -- Only items a vendor of your faction sells (checked in name order until the list is full).
+    local list, shown = {}, 0
+    for i = 1, #hits do
+        local g = hits[i].g
+        local friendly = false
+        for _, vid in ipairs(g.v) do
+            if Friendly(NpcInfo(vid)) and SeenSelling(vid, g.id) ~= false then
+                friendly = true
+                break
+            end
+        end
+        if friendly then
+            shown = shown + 1
+            if #list < MAX_RESULTS then list[#list + 1] = g end
+        end
+    end
+    searchCache.text, searchCache.list, searchCache.more = text, list, shown - #list
+    return list, searchCache.more
+end
+
+local function MatchCategories(text)
+    local out = {}
+    for _, cat in ipairs(CATEGORIES) do
+        for _, w in ipairs(cat.words) do
+            if w:sub(1, #text) == text or (#text > #w - 2 and text:sub(1, #w - 1) == w:sub(1, #w - 1)) then
+                out[#out + 1] = cat
+                break
+            end
+        end
+    end
+    return out
 end
 
 ----------------------------------------------------------------------------------------------
@@ -801,16 +1300,57 @@ local function QuestColor(level)
     return "|cffffd100"
 end
 
+-- Header key -> section the user can switch off in the settings.
+local SECTION = { saved = "saved", questsHere = "turnins", quests = "turnins", goals = "goals",
+    trainers = "trainers", vendors = "vendors", shopping = "shopping" }
+local function Hidden(section) return db.hidden and db.hidden[section] end
+
 local function Header(key, text, count)
+    if SECTION[key] and Hidden(SECTION[key]) then return false end
     model[#model + 1] = { header = true, key = key, text = text, count = count }
     return not db.collapsed[key]
 end
 
 local TURNIN_ICON = "Interface\\GossipFrame\\ActiveQuestIcon" -- yellow "?"
-local summary = { here = 0, other = 0, goals = 0, trainers = 0, vendors = 0 }
+local summary = { here = 0, other = 0, goals = 0, trainers = 0, vendors = 0, shopping = 0 }
+
+local function Note(text) model[#model + 1] = { header = true, key = "note", text = "|cff999999" .. text .. "|r" } end
+
+-- While there is search text the list shows only the matches.
+local function BuildSearch(cur)
+    if index.state ~= "ready" then
+        Note(index.state == "error" and "|cffff5555Could not read QuestieDB|r" or "Loading vendor items…")
+        return
+    end
+    if #query < 2 then
+        Note("Type at least two letters of an item name")
+        return
+    end
+    local svcs = MatchServices(query)
+    local cats = #query >= 3 and MatchCategories(query) or {}
+    local items, more = SearchItems(query)
+    if #svcs > 0 then
+        model[#model + 1] = { header = true, key = "search", text = "Nearest" }
+        for _, sv in ipairs(svcs) do AddWithSellers(ServiceEntry(sv, cur)) end
+    end
+    if #cats + #items > 0 or #svcs == 0 then
+        model[#model + 1] = { header = true, key = "search",
+            text = "Sold by vendors: \"" .. query:gsub("|", "||") .. "\"  |cff888888" .. (#cats + #items + more) .. "|r" }
+    end
+    for _, cat in ipairs(cats) do AddWithSellers(CategoryEntry(cat, cur)) end
+    for _, g in ipairs(items) do AddWithSellers(ItemEntry(g, cur)) end
+    if more > 0 then Note(("… %d more, type more of the name"):format(more)) end
+    if #cats + #items + #svcs == 0 then Note("No vendor sells anything by that name") end
+end
 
 local function BuildModel(cur)
     wipe(model)
+    if query ~= "" then
+        local t = debugprofilestop()
+        BuildSearch(cur)
+        PerfAdd("search", debugprofilestop() - t)
+        return
+    end
     local t0 = debugprofilestop()
     local quests = CollectTurnIns(cur)
     PerfAdd("turnIns", debugprofilestop() - t0)
@@ -840,15 +1380,25 @@ local function BuildModel(cur)
             savedSet[q] = true
         end
     end
-    summary.here, summary.other, summary.goals, summary.trainers, summary.vendors = hereCount, #other, 0, 0, 0
+    summary.here, summary.other, summary.goals, summary.trainers, summary.vendors, summary.shopping = hereCount, #other, 0, 0, 0, 0
     if #saved > 0 and Header("saved", "Saved", #saved) then
         for _, e in ipairs(saved) do model[#model + 1] = e end
+    end
+    -- Shopping list: favourite vendor items, each with the nearest place to buy it.
+    if #charDb.favs > 0 and not Hidden("shopping") then
+        if index.state == "ready" then
+            local list = CollectShopping(cur)
+            summary.shopping = #list
+            if Header("shopping", "Shopping", #list) then
+                for _, e in ipairs(list) do AddWithSellers(e) end
+            end
+        end
     end
     -- Turn-ins in this zone get their own section on top, so they are impossible to miss.
     if #here > 0 and Header("questsHere", "|T" .. TURNIN_ICON .. ":14|t  Turn in here: " .. cur.name, #here) then
         for _, q in ipairs(here) do model[#model + 1] = q end
     end
-    if cur then
+    if cur and not Hidden("goals") then
         t0 = debugprofilestop()
         local goals = CollectGoals(cur, savedSet)
         PerfAdd("goals", debugprofilestop() - t0)
@@ -860,7 +1410,7 @@ local function BuildModel(cur)
     if Header("quests", #here > 0 and "Turn in elsewhere" or "Turn in", #other) then
         for _, q in ipairs(other) do model[#model + 1] = q end
     end
-    if not cur then return end
+    if not cur or (Hidden("trainers") and Hidden("vendors")) then return end
     if index.state ~= "ready" then
         model[#model + 1] = { header = true, key = "loading",
             text = index.state == "error" and "|cffff5555Could not read QuestieDB|r" or "|cff999999Loading trainers and recipes…|r" }
@@ -881,11 +1431,58 @@ end
 local function RowTooltip(row)
     local e = row.entry
     if not e or e.header then return end
-    -- Beside the window, level with the row; flips to the left side near the screen's right edge.
+    -- Beside the window, level with the row, on the side away from a standing tab;
+    -- flips to the other side near the screen edge.
+    local dy = row:GetTop() - frame:GetTop()
+    local leftSide = db.direction == "left"
     GameTooltip:SetOwner(row, "ANCHOR_NONE")
     GameTooltip:ClearAllPoints()
-    GameTooltip:SetPoint("TOPLEFT", frame, "TOPRIGHT", 8, row:GetTop() - frame:GetTop())
-    if e.kind == "quest" then
+    if leftSide then
+        GameTooltip:SetPoint("TOPRIGHT", frame, "TOPLEFT", -8, dy)
+    else
+        GameTooltip:SetPoint("TOPLEFT", frame, "TOPRIGHT", 8, dy)
+    end
+    if e.kind == "npc" then
+        GameTooltip:AddLine(e.svc.label)
+        GameTooltip:AddLine(" ")
+        GameTooltip:AddLine("Nearest", 1, 0.82, 0)
+        local list = VendorsOf(e.good, CurrentZone(), 8)
+        for _, v in ipairs(list) do
+            local where = v.loc.here and FormatDist(v.loc) or ZoneName(v.loc.ui)
+            GameTooltip:AddDoubleLine(v.npc.name .. (v.npc.sub and ("  |cff888888" .. v.npc.sub .. "|r") or ""), where,
+                1, 1, 1, 0.7, 0.7, 0.7)
+        end
+        if #list == 0 then GameTooltip:AddLine("None for your faction", 0.7, 0.7, 0.7) end
+        GameTooltip:AddLine(" ")
+        if e.loc then GameTooltip:AddLine("Click: waypoint to the nearest one and list all of them here", 0.4, 0.8, 1) end
+        GameTooltip:AddLine(e.fav and "Right-click: remove from Shopping"
+            or "Right-click: add to Shopping (shown in every zone)", 0.4, 0.8, 1)
+    elseif e.kind == "item" then
+        local hasItem = e.id and GameTooltip.SetItemByID
+        if hasItem then GameTooltip:SetItemByID(e.id) else GameTooltip:AddLine(e.name) end
+        if e.cat then
+            GameTooltip:AddLine(" ")
+            GameTooltip:AddLine("Best " .. e.cat.label:lower() .. " for your level", 1, 0.82, 0)
+            GameTooltip:AddLine("Switches to a better one as you level up.", 0.7, 0.7, 0.7, true)
+        end
+        if e.count and e.count > 0 then GameTooltip:AddLine(("You have %d"):format(e.count), 1, 1, 1) end
+        if e.good then
+            GameTooltip:AddLine(" ")
+            GameTooltip:AddLine("Sold by", 1, 0.82, 0)
+            local list = VendorsOf(e.good, CurrentZone(), 8)
+            for _, v in ipairs(list) do
+                local where = v.loc.here and FormatDist(v.loc) or ZoneName(v.loc.ui)
+                GameTooltip:AddDoubleLine(v.npc.name .. (v.npc.sub and ("  |cff888888" .. v.npc.sub .. "|r") or ""), where,
+                    1, 1, 1, 0.7, 0.7, 0.7)
+            end
+            if #e.good.v > #list and #list == 8 then GameTooltip:AddLine("…", 0.7, 0.7, 0.7) end
+            if #list == 0 then GameTooltip:AddLine("No vendor for your faction", 0.7, 0.7, 0.7) end
+        end
+        GameTooltip:AddLine(" ")
+        if e.loc then GameTooltip:AddLine("Click: waypoint to the nearest vendor and list every vendor here", 0.4, 0.8, 1) end
+        GameTooltip:AddLine(e.fav and "Right-click: remove from Shopping"
+            or "Right-click: add to Shopping (shown in every zone)", 0.4, 0.8, 1)
+    elseif e.kind == "quest" then
         GameTooltip:AddLine(e.title)
         GameTooltip:AddLine("Turn in to " .. (e.who or "unknown"), 1, 1, 1)
     elseif e.kind == "goal" then
@@ -900,7 +1497,7 @@ local function RowTooltip(row)
         GameTooltip:AddLine(e.name)
         if e.sub then GameTooltip:AddLine(e.sub, 1, 1, 1) end
     end
-    if e.loc then
+    if e.loc and e.kind ~= "item" and e.kind ~= "npc" then
         GameTooltip:AddLine(("%s  %.1f, %.1f"):format(ZoneName(e.loc.ui), e.loc.x, e.loc.y), 0.7, 0.7, 0.7)
     end
     if e.kind == "trainer" and e.offer then
@@ -925,20 +1522,31 @@ local function RowTooltip(row)
         GameTooltip:AddLine(" ")
         for _, r in ipairs(e.recipes) do
             local label = r.name .. "  |cffaaaaaa" .. SkillName(r.skill) .. (r.req and (" " .. r.req) or "") .. "|r"
-            GameTooltip:AddDoubleLine(label, r.price and Money(r.price) or "", 0.2, 1, 0.2, 1, 1, 1)
+            GameTooltip:AddDoubleLine(label, r.price and ((r.approx and "~" or "") .. Money(r.price)) or "", 0.2, 1, 0.2, 1, 1, 1)
         end
     end
-    GameTooltip:AddLine(" ")
-    GameTooltip:AddLine(e.loc and "Click: set waypoint" or "Location missing from the database", 0.4, 0.8, 1)
+    if e.kind ~= "item" and e.kind ~= "npc" then
+        GameTooltip:AddLine(" ")
+        GameTooltip:AddLine(e.loc and "Click: set waypoint" or "Location missing from the database", 0.4, 0.8, 1)
+    end
     if e.quest then
         GameTooltip:AddLine(charDb.saved[e.quest] and "Right-click: remove from Saved"
             or "Right-click: save (stays on top in every zone)", 0.4, 0.8, 1)
     end
     GameTooltip:Show()
-    local right, screen = GameTooltip:GetRight(), UIParent:GetRight()
-    if right and screen and right * GameTooltip:GetEffectiveScale() > screen * UIParent:GetEffectiveScale() then
-        GameTooltip:ClearAllPoints()
-        GameTooltip:SetPoint("TOPRIGHT", frame, "TOPLEFT", -8, row:GetTop() - frame:GetTop())
+    local ts, us = GameTooltip:GetEffectiveScale(), UIParent:GetEffectiveScale()
+    if leftSide then
+        local left = GameTooltip:GetLeft()
+        if left and left * ts < 0 then
+            GameTooltip:ClearAllPoints()
+            GameTooltip:SetPoint("TOPLEFT", frame, "TOPRIGHT", 8, dy)
+        end
+    else
+        local right, screen = GameTooltip:GetRight(), UIParent:GetRight()
+        if right and screen and right * ts > screen * us then
+            GameTooltip:ClearAllPoints()
+            GameTooltip:SetPoint("TOPRIGHT", frame, "TOPLEFT", -8, dy)
+        end
     end
 end
 
@@ -950,7 +1558,10 @@ local ICON = {
     close = hasEUI and EUI_ICONS .. "eui-close.png" or "Interface\\Buttons\\UI-StopButton",
     up = hasEUI and EUI_ICONS .. "eui-arrow-up3.png" or "Interface\\Buttons\\Arrow-Up-Up",
     down = hasEUI and EUI_ICONS .. "eui-arrow-down3.png" or "Interface\\Buttons\\Arrow-Down-Up",
+    left = hasEUI and EUI_ICONS .. "eui-arrow-left.png" or "Interface\\Buttons\\UI-SpellbookIcon-PrevPage-Up",
+    right = hasEUI and EUI_ICONS .. "eui-arrow-right.png" or "Interface\\Buttons\\UI-SpellbookIcon-NextPage-Up",
     eye = hasEUI and EUI_ICONS .. "eui-visible.png" or "Interface\\Icons\\Spell_Shadow_Teleport",
+    gear = hasEUI and EUI_ICONS .. "settings.png" or "Interface\\Buttons\\UI-OptionsButton", -- same as RollLog
     resize = hasEUI and EUI_ICONS .. "eui-resize-5.png" or "Interface\\ChatFrame\\UI-ChatIM-SizeGrabber-Up",
 }
 local OPACITY_STEPS = { 1, 0.75, 0.5, 0.25, 0 }
@@ -996,11 +1607,11 @@ local function IconButton(parent, texture, size, tooltip)
 end
 
 local function CreateRow(i)
-    local body = frame.body
+    local body, list = frame.body, frame.list
     local row = CreateFrame("Button", nil, body)
     row:SetHeight(ROW_H)
-    row:SetPoint("TOPLEFT", body, "TOPLEFT", PAD, -(i - 1) * ROW_H)
-    row:SetPoint("RIGHT", body, "RIGHT", -PAD, 0)
+    row:SetPoint("TOPLEFT", list, "TOPLEFT", PAD, -(i - 1) * ROW_H)
+    row:SetPoint("RIGHT", list, "RIGHT", -PAD, 0)
     row:RegisterForClicks("LeftButtonUp", "RightButtonUp")
     local hl = row:CreateTexture(nil, "HIGHLIGHT")
     hl:SetAllPoints()
@@ -1030,20 +1641,30 @@ local function CreateRow(i)
         local e = self.entry
         if not e then return end
         if button == "RightButton" then
-            if e.quest then
+            if e.kind == "item" or e.kind == "npc" then
+                ToggleFav(e)
+            elseif e.quest then
                 local now = not charDb.saved[e.quest] or nil
                 charDb.saved[e.quest] = now
                 Print((now and "saved: " or "removed from Saved: ") .. e.title)
-                Refresh()
-                if self:IsMouseOver() then RowTooltip(self) end
+            else
+                return
             end
+            Refresh()
+            if self:IsMouseOver() and self.entry then RowTooltip(self) end
             return
         end
         if e.header then
+            if not e.count then return end -- notes and the search title don't fold
             db.collapsed[e.key] = not db.collapsed[e.key] or nil
             Refresh()
         else
             SetWaypoint(e)
+            if e.sellers then
+                local k = ExpandKey(e)
+                expanded[k] = not expanded[k] or nil
+                Refresh()
+            end
         end
     end)
     row:SetScript("OnEnter", RowTooltip)
@@ -1053,7 +1674,12 @@ local function CreateRow(i)
 end
 
 local function VisibleRows()
-    return math.max(1, math.floor((frame.body:GetHeight() - BOTTOM) / ROW_H))
+    return math.max(1, math.floor((frame.list:GetHeight() - BOTTOM) / ROW_H))
+end
+
+local function MoreHere(e)
+    local open = expanded[ExpandKey(e)]
+    return "|cff888888" .. (open and "–" or "+") .. (e.hereCount - 1) .. " more here|r"
 end
 
 local function Render()
@@ -1108,6 +1734,52 @@ local function Render()
                         row.line2:SetText("no goal location in the database")
                         row.right:SetText("")
                     end
+                elseif e.kind == "seller" then
+                    row.line1:SetText("      " .. e.name)
+                    local parts = {}
+                    if e.sub then parts[1] = e.sub end
+                    if not e.loc.here then parts[#parts + 1] = e.loc.zoneName end
+                    if e.checked then parts[#parts + 1] = "|cff33ff33seen selling it|r" end
+                    row.line2:SetText("      " .. table.concat(parts, " · "))
+                    row.right:SetText(e.loc.here and FormatDist(e.loc) or ("|cff888888" .. e.loc.zoneName .. "|r"))
+                elseif e.kind == "npc" then
+                    row.line1:SetText((e.fav and (STAR .. " ") or "") .. "|T" .. e.svc.icon .. ":14|t " .. e.svc.label
+                        .. (e.who and ("  |cff888888" .. e.who .. "|r") or ""))
+                    if e.loc then
+                        row.line2:SetText((e.sub or e.svc.label) .. (e.loc.here and "" or (" · " .. e.loc.zoneName))
+                            .. ((e.hereCount or 0) > 1 and (" · " .. MoreHere(e)) or ""))
+                        row.right:SetText(e.loc.here and FormatDist(e.loc) or ("|cff888888" .. e.loc.zoneName .. "|r"))
+                    else
+                        row.line2:SetText("none for your faction")
+                        row.right:SetText("")
+                    end
+                elseif e.kind == "item" then
+                    local icon = e.id and ItemIcon(e.id)
+                    local level = UnitLevel and UnitLevel("player") or 60
+                    local text = (e.fav and (STAR .. " ") or "") .. (icon and ("|T" .. icon .. ":14|t ") or "")
+                    if e.cat then
+                        text = text .. (e.id and (ItemColor(e.id) .. e.name .. "|r  |cff888888best " .. e.cat.label:lower() .. "|r")
+                            or (e.cat.label .. "  |cff888888nothing for your level|r"))
+                    else
+                        text = text .. ItemColor(e.id) .. e.name .. "|r"
+                        if e.req and e.req > level then text = text .. "  |cffff5555level " .. e.req .. "|r" end
+                    end
+                    row.line1:SetText(text)
+                    local parts = {}
+                    if e.who then
+                        parts[1] = e.who
+                        if e.loc and not e.loc.here then parts[2] = e.loc.zoneName end
+                    elseif e.id then
+                        parts[1] = "no vendor for your faction"
+                    end
+                    if e.hereCount and e.hereCount > 1 then parts[#parts + 1] = MoreHere(e) end
+                    if e.count and e.count > 0 then parts[#parts + 1] = "|cffddddddhave " .. e.count .. "|r" end
+                    row.line2:SetText(table.concat(parts, " · "))
+                    if e.loc then
+                        row.right:SetText(e.loc.here and FormatDist(e.loc) or ("|cff888888" .. e.loc.zoneName .. "|r"))
+                    else
+                        row.right:SetText("")
+                    end
                 elseif e.kind == "trainer" then
                     row.line1:SetText(e.name .. "  |cff888888" .. (e.sub or "") .. "|r")
                     local o, parts = e.offer, {}
@@ -1121,12 +1793,20 @@ local function Render()
                     row.line2:SetText(table.concat(parts, " · "))
                     row.right:SetText(FormatDist(e.loc))
                 else
-                    local names = {}
+                    local names, total, priced, approx = {}, 0, 0, false
                     for k, r in ipairs(e.recipes) do
-                        if k > 4 then break end
-                        names[#names + 1] = "|cff33ff33" .. r.name:gsub("^[^:]+: ", "") .. "|r"
+                        if r.price then total, priced = total + r.price, priced + 1 end
+                        if r.approx then approx = true end
+                        if k <= 4 then
+                            names[#names + 1] = "|cff33ff33" .. r.name:gsub("^[^:]+: ", "") .. "|r"
+                                .. (r.price and (" " .. (r.approx and "|cff888888~|r" or "") .. ShortMoney(r.price)) or "")
+                        end
                     end
-                    row.line1:SetText(e.name .. "  |cff888888" .. #e.recipes .. (#e.recipes == 1 and " recipe|r" or " recipes|r"))
+                    local count = #e.recipes .. (#e.recipes == 1 and " recipe" or " recipes")
+                    if #e.recipes > 1 and priced == #e.recipes then
+                        count = count .. " · " .. (approx and "~" or "") .. "|r" .. ShortMoney(total) .. "|cff888888"
+                    end
+                    row.line1:SetText(e.name .. "  |cff888888" .. count .. "|r")
                     row.line2:SetText(table.concat(names, ", ") .. (#e.recipes > 4 and " …" or ""))
                     row.right:SetText(FormatDist(e.loc))
                 end
@@ -1140,12 +1820,12 @@ local function Render()
         local h = math.max(12, track * visible / total)
         thumb:SetHeight(h)
         thumb:ClearAllPoints()
-        thumb:SetPoint("TOPRIGHT", frame.body, "TOPRIGHT", -3, -(track - h) * offset / (total - visible))
+        thumb:SetPoint("TOPRIGHT", frame.list, "TOPRIGHT", -3, -(track - h) * offset / (total - visible))
         thumb:Show()
         frame.status:SetText(("%d–%d of %d · scroll"):format(offset + 1, math.min(total, offset + visible), total))
     else
         thumb:Hide()
-        frame.status:SetText("Click a row for a waypoint")
+        frame.status:SetText(query ~= "" and "Click: waypoint · Right-click: Shopping" or "Click a row for a waypoint")
     end
 end
 
@@ -1154,28 +1834,32 @@ function Refresh()
     local start = debugprofilestop()
     local cur = CurrentZone()
     BuildModel(cur)
-    local hereText = summary.here > 0 and ("|cffffd100" .. summary.here .. " to turn in here|r") or nil
+    local hereText = summary.here > 0 and not Hidden("turnins") and ("|cffffd100" .. summary.here .. " to turn in here|r") or nil
     if db.windowCollapsed then
         local ar, ag, ab = Accent()
         local function part(label, n) return label .. " " .. Hex(ar, ag, ab) .. n .. "|r" end
         local parts = {}
         if hereText then parts[#parts + 1] = hereText end
-        if summary.other > 0 then parts[#parts + 1] = part(hereText and "Elsewhere" or "Turn in", summary.other) end
-        parts[#parts + 1] = part("Goals", summary.goals)
-        parts[#parts + 1] = part("Trainers", summary.trainers)
-        parts[#parts + 1] = part("Recipes", summary.vendors)
+        if summary.other > 0 and not Hidden("turnins") then
+            parts[#parts + 1] = part(hereText and "Elsewhere" or "Turn in", summary.other)
+        end
+        if not Hidden("goals") then parts[#parts + 1] = part("Goals", summary.goals) end
+        if not Hidden("trainers") then parts[#parts + 1] = part("Trainers", summary.trainers) end
+        if not Hidden("vendors") then parts[#parts + 1] = part("Recipes", summary.vendors) end
         frame.sub:SetText(table.concat(parts, "   "))
+        frame.summaryText = table.concat(parts, "   ")
     else
         frame.sub:SetText((cur and cur.name or "") .. (hereText and ("  ·  " .. hereText) or ""))
     end
     -- Pulsing quest icon in the title bar while something can be turned in in this zone.
-    local show = summary.here > 0
+    local show = summary.here > 0 and not Hidden("turnins")
     if show ~= frame.questIcon:IsShown() then
         frame.questIcon:SetShown(show)
-        frame.title:ClearAllPoints()
-        frame.title:SetPoint("LEFT", show and (PAD + 22) or (PAD + 2), 0)
+        PlaceTitle()
         if show then frame.questPulse:Play() else frame.questPulse:Stop() end
     end
+    frame.hereCount:SetText(show and summary.here or "")
+    frame.hereCount:SetShown(show and IsSide())
     local r0 = debugprofilestop()
     Render()
     local now = debugprofilestop()
@@ -1195,16 +1879,159 @@ local function RequestRefresh()
     end)
 end
 
+-- Which way the list opens from the title bar. Down/up keep a horizontal title bar on top/bottom;
+-- left/right turn it into a standing tab, and the list slides out beside it.
+-- `point` is the corner that stays put (saved position), `grip` the corner you resize from.
+local DIRS = {
+    down = { point = "TOPLEFT", grip = "BOTTOMRIGHT", label = "Down" },
+    up = { point = "BOTTOMLEFT", grip = "TOPRIGHT", label = "Up" },
+    right = { point = "TOPLEFT", grip = "BOTTOMRIGHT", label = "To the right" },
+    left = { point = "TOPRIGHT", grip = "BOTTOMLEFT", label = "To the left" },
+}
+local DIR_ORDER = { "down", "up", "right", "left" }
+local ToggleConfig -- the settings window, defined after the main frame
+local OPPOSITE = { down = "up", up = "down", left = "right", right = "left" }
+local TAB_H = 134 -- folded height of the standing tab
+
+local function Dir() return DIRS[db.direction] and db.direction or "down" end
+IsSide = function() local d = Dir() return d == "left" or d == "right" end
+
 local function ApplyOpacity()
-    frame.bg:SetAlpha(db.opacity or 1)
+    local a = db.opacity or 1
+    frame.bg:SetAlpha(a)
+    frame.bar.strip:SetAlpha(a)
+    frame.head.strip:SetAlpha(a)
+end
+
+local function ApplyPosition()
+    frame:ClearAllPoints()
+    local p = db.pos
+    if p then
+        frame:SetPoint(p[1], UIParent, "BOTTOMLEFT", p[2], p[3])
+    else
+        frame:SetPoint("TOPRIGHT", UIParent, "RIGHT", -120, 260)
+    end
+end
+
+-- Save the fixed corner of the current direction, so folding and resizing grow away from it.
+local function SavePosition()
+    local pt = DIRS[Dir()].point
+    local x = pt:find("RIGHT") and frame:GetRight() or frame:GetLeft()
+    local y = pt:find("TOP") and frame:GetTop() or frame:GetBottom()
+    if x and y then db.pos = { pt, x, y } end
+end
+
+PlaceTitle = function()
+    local t = frame.title
+    t:ClearAllPoints()
+    if IsSide() then
+        t:SetPoint("LEFT", frame.head, "LEFT", PAD + 2, 0)
+    else
+        t:SetPoint("LEFT", frame.bar, "LEFT", frame.questIcon:IsShown() and (PAD + 22) or (PAD + 2), 0)
+    end
+end
+
+local function Layout()
+    local d, c, side = Dir(), db.windowCollapsed and true or false, IsSide()
+    local bar, head, body = frame.bar, frame.head, frame.body
+    local W, H = db.width or 380, db.height or 440
+    if c then
+        frame:SetSize(side and BAR_H or W, side and TAB_H or BAR_H)
+    else
+        frame:SetSize(W, H)
+    end
+    if frame.SetResizeBounds then
+        if c then
+            local w, h = frame:GetSize()
+            frame:SetResizeBounds(w, h, w, h)
+        else
+            frame:SetResizeBounds(300, 200, 900, 1200)
+        end
+    end
+
+    bar:ClearAllPoints()
+    if d == "down" then
+        bar:SetPoint("TOPLEFT"); bar:SetPoint("TOPRIGHT"); bar:SetHeight(BAR_H)
+    elseif d == "up" then
+        bar:SetPoint("BOTTOMLEFT"); bar:SetPoint("BOTTOMRIGHT"); bar:SetHeight(BAR_H)
+    elseif d == "right" then
+        bar:SetPoint("TOPLEFT"); bar:SetPoint("BOTTOMLEFT"); bar:SetWidth(BAR_H)
+    else
+        bar:SetPoint("TOPRIGHT"); bar:SetPoint("BOTTOMRIGHT"); bar:SetWidth(BAR_H)
+    end
+
+    -- Side modes: the panel beside the tab gets its own title strip (head).
+    head:ClearAllPoints()
+    head:SetHeight(BAR_H)
+    if d == "right" then
+        head:SetPoint("TOPLEFT", BAR_H, 0); head:SetPoint("TOPRIGHT")
+    elseif d == "left" then
+        head:SetPoint("TOPLEFT"); head:SetPoint("TOPRIGHT", -BAR_H, 0)
+    end
+    head:SetShown(side and not c)
+
+    body:ClearAllPoints()
+    if d == "down" then
+        body:SetPoint("TOPLEFT", 0, -(BAR_H + 6)); body:SetPoint("BOTTOMRIGHT")
+    elseif d == "up" then
+        body:SetPoint("TOPLEFT", 0, -6); body:SetPoint("BOTTOMRIGHT", 0, BAR_H)
+    elseif d == "right" then
+        body:SetPoint("TOPLEFT", BAR_H, -(BAR_H + 6)); body:SetPoint("BOTTOMRIGHT")
+    else
+        body:SetPoint("TOPLEFT", 0, -(BAR_H + 6)); body:SetPoint("BOTTOMRIGHT", -BAR_H, 0)
+    end
+    body:SetShown(not c)
+
+    -- Title and zone/summary text: in the bar, or in the head strip beside a standing tab.
+    frame.title:SetParent(side and head or bar)
+    frame.sub:SetParent(side and head or bar)
+    frame.sub:SetShown(not side or not c)
+    frame.sub:ClearAllPoints()
+    frame.sub:SetPoint("LEFT", frame.title, "RIGHT", 8, 0)
+    frame.sub:SetPoint("RIGHT", side and head or bar, "RIGHT", side and -8 or -92, 0)
+    frame.title:SetShown(not side or not c)
+
+    -- Buttons: a row on the right of a horizontal bar, a column down a standing tab.
+    local close, fold, eye, gear, icon, count = frame.close, frame.fold, frame.eye, frame.gear, frame.questIcon, frame.hereCount
+    for _, w in ipairs({ close, fold, eye, gear, icon, count }) do w:ClearAllPoints() end
+    if side then
+        close:SetPoint("TOP", bar, "TOP", 0, -8)
+        fold:SetPoint("TOP", close, "BOTTOM", 0, -10)
+        eye:SetPoint("TOP", fold, "BOTTOM", 0, -9)
+        gear:SetPoint("TOP", eye, "BOTTOM", 0, -8)
+        icon:SetPoint("TOP", gear, "BOTTOM", 0, -10)
+        count:SetPoint("TOP", icon, "BOTTOM", 0, -2)
+    else
+        close:SetPoint("RIGHT", bar, "RIGHT", -8, 0)
+        fold:SetPoint("RIGHT", close, "LEFT", -8, 0)
+        eye:SetPoint("RIGHT", fold, "LEFT", -8, 0)
+        gear:SetPoint("RIGHT", eye, "LEFT", -8, 0)
+        icon:SetPoint("LEFT", bar, "LEFT", PAD, 0)
+    end
+    count:SetShown(side and icon:IsShown())
+    fold.icon:SetTexture(ICON[c and d or OPPOSITE[d]])
+    PlaceTitle()
+
+    -- Resize grip in the corner opposite the fixed one; the texture is flipped to match.
+    local g = DIRS[d].grip
+    frame.grip:ClearAllPoints()
+    frame.grip:SetPoint(g, body, g, g:find("LEFT") and 4 or -4, g:find("TOP") and -4 or 4)
+    local l, r = 0, 1
+    local t, b = 0, 1
+    if g:find("LEFT") then l, r = 1, 0 end
+    if g:find("TOP") then t, b = 1, 0 end
+    frame.grip.icon:SetTexCoord(l, r, t, b)
+    frame.status:ClearAllPoints()
+    if g:find("LEFT") then
+        frame.status:SetPoint("BOTTOMRIGHT", body, "BOTTOMRIGHT", -(PAD + 2), 7)
+    else
+        frame.status:SetPoint("BOTTOMLEFT", body, "BOTTOMLEFT", PAD + 2, 7)
+    end
+    ApplyPosition()
 end
 
 local function ApplyCollapsed()
-    local c = db.windowCollapsed and true or false
-    frame.body:SetShown(not c)
-    if frame.SetResizeBounds then frame:SetResizeBounds(300, c and BAR_H or 200, 700, 1000) end
-    frame:SetHeight(c and BAR_H or (db.height or 440))
-    frame.fold.icon:SetTexture(c and ICON.down or ICON.up)
+    Layout()
     Refresh()
 end
 
@@ -1213,19 +2040,21 @@ local function ToggleCollapsed()
     ApplyCollapsed()
 end
 
-local function SavePosition()
-    db.left, db.top = frame:GetLeft(), frame:GetTop()
+local function SetDirection(d)
+    if not DIRS[d] then return end
+    local old = Dir()
+    db.direction = d ~= "down" and d or nil
+    if d ~= old then
+        SavePosition() -- the new direction's fixed corner, measured where the window is now
+        Layout()
+        Refresh()
+    end
 end
 
 local function PaintFallback(bg)
     local fill = bg:CreateTexture(nil, "BACKGROUND", nil, -8)
     fill:SetAllPoints()
     fill:SetColorTexture(0.06, 0.06, 0.07, 0.88)
-    local bar = bg:CreateTexture(nil, "BACKGROUND", nil, -5)
-    bar:SetPoint("TOPLEFT")
-    bar:SetPoint("TOPRIGHT")
-    bar:SetHeight(BAR_H)
-    bar:SetColorTexture(0, 0, 0, 0.5)
     for _, side in ipairs({ { "TOPLEFT", "TOPRIGHT", 0, 1 }, { "BOTTOMLEFT", "BOTTOMRIGHT", 0, 1 },
         { "TOPLEFT", "BOTTOMLEFT", 1, 0 }, { "TOPRIGHT", "BOTTOMRIGHT", 1, 0 } }) do
         local t = bg:CreateTexture(nil, "BORDER")
@@ -1236,24 +2065,91 @@ local function PaintFallback(bg)
     end
 end
 
+-- Title bar and head strip: drag to move, click to fold, right-click for the open direction.
+local function MakeHandle(parent, level)
+    local h = CreateFrame("Frame", nil, parent)
+    h:SetFrameLevel(level)
+    h:EnableMouse(true)
+    h:RegisterForDrag("LeftButton")
+    h.strip = h:CreateTexture(nil, "BACKGROUND", nil, -5) -- the dark title band (EUI style)
+    h.strip:SetAllPoints()
+    h.strip:SetColorTexture(0, 0, 0, 0.5)
+    local dragged
+    h:SetScript("OnDragStart", function()
+        dragged = true
+        GameTooltip:Hide()
+        frame:StartMoving()
+    end)
+    h:SetScript("OnDragStop", function()
+        frame:StopMovingOrSizing()
+        SavePosition()
+        ApplyPosition()
+    end)
+    h:SetScript("OnMouseUp", function(self, button)
+        if button == "LeftButton" and not dragged then
+            ToggleCollapsed()
+        elseif button == "RightButton" then
+            ToggleConfig()
+        end
+        dragged = false
+    end)
+    return h
+end
+
+-- Search box at the top of the list: typing switches the list to vendor items matching the text.
+local SEARCH_H = 26
+local searchPending
+local function SetQuery(text)
+    text = (text or ""):lower():match("^%s*(.-)%s*$")
+    if text == query then return end
+    query = text
+    offset = 0
+    if searchPending then return end -- one refresh per burst of typing, with the latest text
+    searchPending = true
+    C_Timer.After(0.15, function()
+        searchPending = nil
+        Refresh()
+    end)
+end
+
+local function CreateSearchBox(body)
+    local ok, box = pcall(CreateFrame, "EditBox", "WhatsHereSearch", body, "SearchBoxTemplate")
+    if not ok or not box then box = CreateFrame("EditBox", "WhatsHereSearch", body, "InputBoxTemplate") end
+    box:SetAutoFocus(false)
+    box:SetHeight(20)
+    box:SetPoint("TOPLEFT", body, "TOPLEFT", PAD + 6, -2)
+    box:SetPoint("RIGHT", body, "RIGHT", -PAD, 0)
+    box:SetMaxLetters(40)
+    if type(box.Instructions) == "table" then box.Instructions:SetText("Search: arrows, water, stable, flux…") end
+    box:HookScript("OnTextChanged", function(self) SetQuery(self:GetText()) end)
+    box:HookScript("OnEnterPressed", function(self) self:ClearFocus() end)
+    box:HookScript("OnEscapePressed", function(self)
+        self:SetText("")
+        self:ClearFocus()
+    end)
+    frame.search = box
+end
+
+local function ApplySearchBox()
+    local show = not Hidden("search")
+    frame.search:SetShown(show)
+    if not show and frame.search:GetText() ~= "" then frame.search:SetText("") end
+    frame.list:ClearAllPoints()
+    frame.list:SetPoint("TOPLEFT", frame.body, "TOPLEFT", 0, show and -SEARCH_H or 0)
+    frame.list:SetPoint("BOTTOMRIGHT", frame.body, "BOTTOMRIGHT")
+end
+
 local function CreateMainFrame()
+    if db.left and db.top and not db.pos then db.pos = { "TOPLEFT", db.left, db.top } end -- 0.2.x position
+    db.left, db.top = nil, nil
+
     frame = CreateFrame("Frame", "WhatsHereFrame", UIParent)
-    frame:SetSize(db.width or 380, db.windowCollapsed and BAR_H or (db.height or 440))
-    if db.left and db.top then
-        frame:SetPoint("TOPLEFT", UIParent, "BOTTOMLEFT", db.left, db.top)
-    else
-        frame:SetPoint("TOPRIGHT", UIParent, "RIGHT", -120, 260)
-    end
     frame:SetFrameStrata("MEDIUM")
     frame:SetClampedToScreen(true)
     frame:SetMovable(true)
     frame:SetResizable(true)
     if frame.SetDontSavePosition then frame:SetDontSavePosition(true) end
-    if frame.SetResizeBounds then
-        frame:SetResizeBounds(300, 200, 700, 1000)
-    elseif frame.SetMinResize then
-        frame:SetMinResize(300, BAR_H)
-    end
+    if not frame.SetResizeBounds and frame.SetMinResize then frame:SetMinResize(300, BAR_H) end
     local level = frame:GetFrameLevel()
 
     -- Backdrop on its own child so the opacity setting fades only the background, never the text.
@@ -1262,37 +2158,25 @@ local function CreateMainFrame()
     frame.bg:SetFrameLevel(level)
     PaintFallback(frame.bg)
 
-    -- Title bar: drag to move, click to fold the list up/down.
-    local bar = CreateFrame("Frame", nil, frame)
-    bar:SetPoint("TOPLEFT")
-    bar:SetPoint("TOPRIGHT")
-    bar:SetHeight(BAR_H)
-    bar:SetFrameLevel(level + 3)
-    bar:EnableMouse(true)
-    bar:RegisterForDrag("LeftButton")
-    local dragged
-    bar:SetScript("OnDragStart", function()
-        dragged = true
-        frame:StartMoving()
+    local bar = MakeHandle(frame, level + 3)
+    frame.bar = bar
+    local head = MakeHandle(frame, level + 3)
+    frame.head = head
+    bar:SetScript("OnEnter", function(self)
+        if not (IsSide() and db.windowCollapsed) then return end
+        GameTooltip:SetOwner(self, Dir() == "left" and "ANCHOR_LEFT" or "ANCHOR_RIGHT")
+        GameTooltip:AddLine("What's Here")
+        if frame.summaryText then GameTooltip:AddLine(frame.summaryText, 1, 1, 1) end
+        GameTooltip:AddLine("Click: open the list · Right-click: settings", 0.4, 0.8, 1)
+        GameTooltip:Show()
     end)
-    bar:SetScript("OnDragStop", function()
-        frame:StopMovingOrSizing()
-        SavePosition()
-        frame:ClearAllPoints()
-        frame:SetPoint("TOPLEFT", UIParent, "BOTTOMLEFT", db.left, db.top)
-    end)
-    bar:SetScript("OnMouseUp", function(_, button)
-        if button == "LeftButton" and not dragged then ToggleCollapsed() end
-        dragged = false
-    end)
+    bar:SetScript("OnLeave", GameTooltip_Hide)
 
     local title = Text(bar, "GameFontNormal")
-    title:SetPoint("LEFT", PAD + 2, 0)
     title:SetText("What's Here")
     frame.title = title
     frame.questIcon = bar:CreateTexture(nil, "OVERLAY")
     frame.questIcon:SetSize(16, 16)
-    frame.questIcon:SetPoint("LEFT", PAD, 0)
     frame.questIcon:SetTexture(TURNIN_ICON)
     frame.questIcon:Hide()
     frame.questPulse = frame.questIcon:CreateAnimationGroup()
@@ -1301,25 +2185,24 @@ local function CreateMainFrame()
     fade:SetFromAlpha(1)
     fade:SetToAlpha(0.35)
     fade:SetDuration(0.8)
+    frame.hereCount = Text(bar, "GameFontNormalSmall")
+    frame.hereCount:SetTextColor(1, 0.82, 0)
     frame.sub = Text(bar, "GameFontHighlightSmall")
-    frame.sub:SetPoint("LEFT", title, "RIGHT", 8, 0)
-    frame.sub:SetPoint("RIGHT", bar, "RIGHT", -70, 0)
     frame.sub:SetJustifyH("LEFT")
     frame.sub:SetWordWrap(false)
     frame.sub:SetTextColor(0.7, 0.7, 0.7)
 
-    local close = IconButton(bar, ICON.close, 12, function(tt) tt:AddLine("Hide the list  (/wh brings it back)") end)
-    close:SetPoint("RIGHT", -8, 0)
-    close:SetScript("OnClick", function()
+    frame.close = IconButton(bar, ICON.close, 12, function(tt) tt:AddLine("Hide the list  (/wh brings it back)") end)
+    frame.close:SetScript("OnClick", function()
         db.shown = false
         frame:Hide()
     end)
 
     frame.fold = IconButton(bar, ICON.up, 12, function(tt)
-        tt:AddLine(db.windowCollapsed and "Expand the list" or "Collapse the list")
+        tt:AddLine(db.windowCollapsed and "Open the list" or "Fold the list")
         tt:AddLine("You can also click the title bar", 0.7, 0.7, 0.7)
+        tt:AddLine("Which way it opens: Settings (gear or right-click the title bar)", 0.7, 0.7, 0.7)
     end)
-    frame.fold:SetPoint("RIGHT", close, "LEFT", -8, 0)
     frame.fold:SetScript("OnClick", ToggleCollapsed)
 
     local eye = IconButton(bar, ICON.eye, 14, function(tt)
@@ -1327,7 +2210,9 @@ local function CreateMainFrame()
         tt:AddLine("Click: change transparency", 0.7, 0.7, 0.7)
         tt:AddLine("Mouse wheel: fine-tune", 0.7, 0.7, 0.7)
     end)
-    eye:SetPoint("RIGHT", frame.fold, "LEFT", -8, 0)
+    frame.eye = eye
+    frame.gear = IconButton(bar, ICON.gear, 13, function(tt) tt:AddLine("Settings") end)
+    frame.gear:SetScript("OnClick", function() ToggleConfig() end)
     eye:SetScript("OnClick", function(self)
         local cur, nextStep = db.opacity or 1, OPACITY_STEPS[1]
         for i, v in ipairs(OPACITY_STEPS) do
@@ -1350,15 +2235,17 @@ local function CreateMainFrame()
 
     -- Body: rows, footer, scroll thumb and resize grip; hidden when folded.
     local body = CreateFrame("Frame", nil, frame)
-    body:SetPoint("TOPLEFT", 0, -(BAR_H + 6))
-    body:SetPoint("BOTTOMRIGHT")
     body:SetFrameLevel(level + 2)
     frame.body = body
     body:EnableMouse(true) -- clicks between rows must not fall through to the world
 
     frame.status = Text(body, "GameFontHighlightSmall")
-    frame.status:SetPoint("BOTTOMLEFT", PAD + 2, 7)
     frame.status:SetTextColor(0.5, 0.5, 0.5)
+
+    -- The rows live in `list`, which starts below the search box when that is shown.
+    frame.list = CreateFrame("Frame", nil, body)
+    CreateSearchBox(body)
+    ApplySearchBox()
 
     frame.thumb = body:CreateTexture(nil, "OVERLAY")
     frame.thumb:SetWidth(2)
@@ -1366,14 +2253,13 @@ local function CreateMainFrame()
     frame.thumb:Hide()
 
     local grip = IconButton(body, ICON.resize, 12)
-    grip:SetPoint("BOTTOMRIGHT", -4, 4)
-    grip:SetScript("OnMouseDown", function() frame:StartSizing("BOTTOMRIGHT") end)
+    frame.grip = grip
+    grip:SetScript("OnMouseDown", function() frame:StartSizing(DIRS[Dir()].grip) end)
     grip:SetScript("OnMouseUp", function()
         frame:StopMovingOrSizing()
         db.width, db.height = frame:GetSize()
         SavePosition()
-        frame:ClearAllPoints()
-        frame:SetPoint("TOPLEFT", UIParent, "BOTTOMLEFT", db.left, db.top)
+        ApplyPosition()
         Render()
     end)
     frame:SetScript("OnSizeChanged", function() if #model > 0 then Render() end end)
@@ -1394,20 +2280,214 @@ local function CreateMainFrame()
     end)
     frame:SetScript("OnShow", Refresh)
 
+    Layout()
     ApplyOpacity()
-    body:SetShown(not db.windowCollapsed)
-    frame.fold.icon:SetTexture(db.windowCollapsed and ICON.down or ICON.up)
-    if db.windowCollapsed and frame.SetResizeBounds then frame:SetResizeBounds(300, BAR_H, 700, 1000) end
     frame:Hide()
 
     if EllesmereUI and EllesmereUI.RegisterSkin then
         EllesmereUI.RegisterSkin(ADDON, function(S)
             skin = S
-            S.Shell(frame.bg) -- fades the fallback art and paints the EUI backdrop, title strip and border
+            -- EUI backdrop and border; we draw the title band ourselves, since it moves with the direction.
+            S.Shell(frame.bg, { noTopBar = true })
+            if S.EditBox and frame.search then S.EditBox(frame.search) end
             for _, fs in ipairs(fonts) do S.Font(fs) end
             if S.OnLooksChanged then S.OnLooksChanged(Refresh) end
             Refresh()
         end)
+    end
+end
+
+-- Settings: a small window beside the list (gear button, right-click on the title bar, /wh config).
+local config
+local configUpdating -- true while UpdateConfig sets the slider, so it doesn't write back
+local SECTIONS = {
+    { key = "search", label = "Search box" },
+    { key = "saved", label = "Saved quests" },
+    { key = "shopping", label = "Shopping list" },
+    { key = "turnins", label = "Quests to turn in" },
+    { key = "goals", label = "Quest goals" },
+    { key = "trainers", label = "Trainers" },
+    { key = "vendors", label = "Recipes" },
+}
+local CFG_W = 264
+
+local function UpdateConfig()
+    if not config then return end
+    local ar, ag, ab = Accent()
+    for d, b in pairs(config.dirButtons) do
+        local on = Dir() == d
+        b.fill:SetColorTexture(ar, ag, ab, on and 0.35 or 0)
+        b.label:SetTextColor(on and 1 or 0.75, on and 1 or 0.75, on and 1 or 0.75)
+        b.icon:SetVertexColor(on and 1 or 0.7, on and 1 or 0.7, on and 1 or 0.7)
+    end
+    config.thumb:SetColorTexture(ar, ag, ab, 1)
+    configUpdating = true
+    config.slider:SetValue(math.floor((db.opacity or 1) * 100 + 0.5))
+    configUpdating = nil
+    config.opacityValue:SetText(("%d %%"):format((db.opacity or 1) * 100 + 0.5))
+    for _, cb in ipairs(config.checks) do cb:SetChecked(not db.hidden[cb.key]) end
+end
+
+local function PlaceConfig()
+    config:ClearAllPoints()
+    if frame:IsShown() then
+        if Dir() == "left" then
+            config:SetPoint("TOPRIGHT", frame, "TOPLEFT", -8, 0)
+        else
+            config:SetPoint("TOPLEFT", frame, "TOPRIGHT", 8, 0)
+        end
+    else
+        config:SetPoint("CENTER")
+    end
+end
+
+local function CreateConfig()
+    local c = CreateFrame("Frame", "WhatsHereConfig", UIParent)
+    config = c
+    c:SetSize(CFG_W, 330)
+    c:SetFrameStrata("DIALOG")
+    c:SetClampedToScreen(true)
+    c:SetMovable(true)
+    c:EnableMouse(true)
+    c:RegisterForDrag("LeftButton")
+    c:SetScript("OnDragStart", c.StartMoving)
+    c:SetScript("OnDragStop", c.StopMovingOrSizing)
+    tinsert(UISpecialFrames, "WhatsHereConfig") -- Esc closes it
+    c.bg = CreateFrame("Frame", nil, c)
+    c.bg:SetAllPoints()
+    c.bg:SetFrameLevel(c:GetFrameLevel())
+    PaintFallback(c.bg)
+    local strip = c.bg:CreateTexture(nil, "BACKGROUND", nil, -5)
+    strip:SetPoint("TOPLEFT"); strip:SetPoint("TOPRIGHT"); strip:SetHeight(BAR_H)
+    strip:SetColorTexture(0, 0, 0, 0.5)
+
+    local title = Text(c, "GameFontNormal")
+    title:SetPoint("TOPLEFT", PAD + 2, -6)
+    title:SetText("What's Here – Settings")
+    local close = IconButton(c, ICON.close, 12)
+    close:SetPoint("TOPRIGHT", -8, -6)
+    close:SetScript("OnClick", function() c:Hide() end)
+
+    local y = -(BAR_H + 12)
+    local function Heading(text)
+        local h = Text(c, "GameFontNormalSmall")
+        h:SetPoint("TOPLEFT", PAD + 2, y)
+        h:SetText(text)
+        y = y - 18
+        return h
+    end
+
+    -- Which way the list opens: four toggle buttons.
+    Heading("Open the list")
+    c.dirButtons = {}
+    local bw = (CFG_W - 2 * PAD - 3 * 4) / 4
+    for i, d in ipairs(DIR_ORDER) do
+        local b = CreateFrame("Button", nil, c)
+        b:SetSize(bw, 40)
+        b:SetPoint("TOPLEFT", PAD + (i - 1) * (bw + 4), y)
+        local edge = b:CreateTexture(nil, "BACKGROUND")
+        edge:SetAllPoints()
+        edge:SetColorTexture(1, 1, 1, 0.06)
+        b.fill = b:CreateTexture(nil, "BORDER")
+        b.fill:SetAllPoints()
+        local hl = b:CreateTexture(nil, "HIGHLIGHT")
+        hl:SetAllPoints()
+        hl:SetColorTexture(1, 1, 1, 0.08)
+        b.icon = b:CreateTexture(nil, "ARTWORK")
+        b.icon:SetSize(12, 12)
+        b.icon:SetPoint("TOP", 0, -6)
+        b.icon:SetTexture(ICON[d])
+        b.label = Text(b, "GameFontHighlightSmall")
+        b.label:SetPoint("BOTTOM", 0, 5)
+        b.label:SetText(({ down = "Down", up = "Up", right = "Right", left = "Left" })[d])
+        b:SetScript("OnClick", function()
+            SetDirection(d)
+            PlaceConfig()
+            UpdateConfig()
+        end)
+        c.dirButtons[d] = b
+    end
+    y = y - 40 - 14
+
+    -- Background opacity: a plain slider with an accent thumb (EUI has no slider skin).
+    Heading("Background")
+    c.opacityValue = Text(c, "GameFontHighlightSmall")
+    c.opacityValue:SetPoint("TOPRIGHT", -(PAD + 2), y + 18)
+    local s = CreateFrame("Slider", nil, c)
+    c.slider = s
+    s:SetOrientation("HORIZONTAL")
+    s:SetSize(CFG_W - 2 * PAD - 8, 16)
+    s:SetPoint("TOPLEFT", PAD + 4, y)
+    s:SetMinMaxValues(0, 100)
+    s:SetValueStep(5)
+    if s.SetObeyStepOnDrag then s:SetObeyStepOnDrag(true) end
+    local track = s:CreateTexture(nil, "BACKGROUND")
+    track:SetHeight(4)
+    track:SetPoint("LEFT"); track:SetPoint("RIGHT")
+    track:SetColorTexture(1, 1, 1, 0.15)
+    c.thumb = s:CreateTexture(nil, "OVERLAY")
+    c.thumb:SetSize(8, 16)
+    s:SetThumbTexture(c.thumb)
+    s:EnableMouseWheel(true)
+    s:SetScript("OnMouseWheel", function(self, delta) self:SetValue(self:GetValue() + delta * 5) end)
+    s:SetScript("OnValueChanged", function(_, v)
+        if configUpdating then return end
+        db.opacity = math.floor(v + 0.5) / 100
+        ApplyOpacity()
+        c.opacityValue:SetText(("%d %%"):format(db.opacity * 100 + 0.5))
+    end)
+    y = y - 16 - 14
+
+    -- Sections to show.
+    Heading("Show")
+    c.checks = {}
+    for _, sec in ipairs(SECTIONS) do
+        local cb = CreateFrame("CheckButton", nil, c, "UICheckButtonTemplate")
+        cb:SetSize(20, 20)
+        cb:SetPoint("TOPLEFT", PAD, y + 2)
+        cb.key = sec.key
+        local tpl = type(cb.Text) == "table" and cb.Text or (type(cb.text) == "table" and cb.text)
+        if tpl then tpl:SetText("") end -- we draw our own label (skinned font)
+        local label = Text(c, "GameFontHighlightSmall")
+        label:SetPoint("LEFT", cb, "RIGHT", 4, 0)
+        label:SetText(sec.label)
+        cb:SetScript("OnClick", function(self)
+            db.hidden[self.key] = not self:GetChecked() or nil
+            if self.key == "search" then ApplySearchBox() end
+            Refresh()
+        end)
+        if skin and skin.Checkbox then skin.Checkbox(cb) end
+        c.checks[#c.checks + 1] = cb
+        y = y - 22
+    end
+    y = y - 8
+
+    local reset = CreateFrame("Button", nil, c, "UIPanelButtonTemplate")
+    reset:SetSize(CFG_W - 2 * PAD, 22)
+    reset:SetPoint("TOPLEFT", PAD, y)
+    reset:SetText("Reset window position and size")
+    reset:SetScript("OnClick", function()
+        db.pos, db.width, db.height = nil, nil, nil
+        Layout()
+        PlaceConfig()
+        Refresh()
+    end)
+    if skin and skin.Button then skin.Button(reset) end
+    y = y - 22 - PAD
+    c:SetHeight(-y)
+
+    if skin then skin.Shell(c.bg) end -- EUI backdrop, title strip and border
+    c:SetScript("OnShow", UpdateConfig)
+    c:Hide()
+end
+
+ToggleConfig = function()
+    if not config then CreateConfig() end
+    if config:IsShown() then
+        config:Hide()
+    else
+        PlaceConfig()
+        config:Show()
     end
 end
 
@@ -1453,10 +2533,14 @@ events:SetScript("OnEvent", function(_, event, arg1)
             db = WhatsHereDB
             if db.shown == nil then db.shown = true end -- first install: open straight away
             db.collapsed = db.collapsed or {}
+            db.prices = db.prices or {}
+            db.stock = db.stock or {} -- npcId -> { [itemId] = true } as seen at the merchant
+            db.hidden = db.hidden or {}
             db.allProfessions, db.point = nil, nil -- removed options
             WhatsHereCharDB = WhatsHereCharDB or {}
             charDb = WhatsHereCharDB
             charDb.saved = charDb.saved or {}
+            charDb.favs = charDb.favs or {}
         end
         return
     end
@@ -1473,7 +2557,7 @@ events:SetScript("OnEvent", function(_, event, arg1)
         for _, ev in ipairs({ "ZONE_CHANGED_NEW_AREA", "ZONE_CHANGED", "ZONE_CHANGED_INDOORS", "PLAYER_ENTERING_WORLD",
             "QUEST_LOG_UPDATE", "QUEST_TURNED_IN", "QUEST_ACCEPTED", "SKILL_LINES_CHANGED", "LEARNED_SPELL_IN_TAB",
             "NEW_RECIPE_LEARNED", "TRADE_SKILL_LIST_UPDATE", "GET_ITEM_INFO_RECEIVED", "TRAINER_CLOSED",
-            "PLAYER_LEVEL_UP", "QUEST_REMOVED" }) do
+            "PLAYER_LEVEL_UP", "QUEST_REMOVED", "MERCHANT_SHOW", "MERCHANT_UPDATE", "BAG_UPDATE_DELAYED" }) do
             pcall(events.RegisterEvent, events, ev)
         end
         perf.since = GetTime()
@@ -1481,6 +2565,7 @@ events:SetScript("OnEvent", function(_, event, arg1)
         if db.shown then frame:Show() end
         return
     end
+    if event == "MERCHANT_SHOW" or event == "MERCHANT_UPDATE" then ScanMerchant() end
     if event == "SKILL_LINES_CHANGED" or event == "LEARNED_SPELL_IN_TAB" or event == "NEW_RECIPE_LEARNED"
         or event == "TRAINER_CLOSED" or event == "TRADE_SKILL_LIST_UPDATE" then
         ScanProfessions()
@@ -1501,15 +2586,22 @@ SlashCmdList.WHATSHERE = function(msg)
     msg = (msg or ""):lower():match("^%s*(.-)%s*$")
     if not frame then return end
     if msg == "reset" then
-        db.left, db.top, db.width, db.height, db.opacity, db.windowCollapsed = nil, nil, nil, nil, nil, nil
-        frame:ClearAllPoints()
-        frame:SetPoint("TOPRIGHT", UIParent, "RIGHT", -120, 260)
-        frame:SetSize(380, 440)
-        frame.bg:SetAlpha(1)
-        frame.body:Show()
-        frame.fold.icon:SetTexture(ICON.up)
+        db.pos, db.width, db.height, db.opacity, db.windowCollapsed, db.direction = nil, nil, nil, nil, nil, nil
+        Layout()
+        ApplyOpacity()
         db.shown = true
         frame:Show()
+        Refresh()
+    elseif msg == "config" or msg == "settings" or msg == "options" then
+        ToggleConfig()
+    elseif msg:match("^open") then
+        local d = msg:match("^open%s+(%a+)")
+        if d and DIRS[d] then
+            SetDirection(d)
+            Print("opens " .. DIRS[d].label:lower() .. ".")
+        else
+            Print("usage: /wh open down | up | left | right")
+        end
     elseif msg == "perf" then
         local secs = GetTime() - (perf.since or GetTime())
         local n = math.max(perf.n, 1)
@@ -1528,10 +2620,17 @@ SlashCmdList.WHATSHERE = function(msg)
         for i = 1, #evs do evs[i] = evs[i][1] .. " " .. evs[i][2] end
         Print("events: " .. (#evs > 0 and table.concat(evs, ", ", 1, math.min(#evs, 6)) or "none"))
         perf.n, perf.total, perf.max, perf.t, perf.c, perf.ev, perf.since = 0, 0, 0, {}, {}, {}, GetTime()
+    elseif msg == "find" or msg:match("^find%s") or msg == "search" or msg:match("^search%s") then
+        local text = msg:match("^%a+%s+(.+)$") or ""
+        db.shown = true
+        frame:Show()
+        if db.windowCollapsed then ToggleCollapsed() end
+        if frame.search:IsShown() then frame.search:SetText(text) end
+        SetQuery(text)
     elseif msg == "status" then
         local nv = 0
         for _ in pairs(index.vendors) do nv = nv + 1 end
-        Print(("index: %s, %d trainers, %d recipe vendors."):format(index.state, #index.trainers, nv))
+        Print(("index: %s, %d trainers, %d recipe vendors, %d vendor items."):format(index.state, #index.trainers, nv, #index.goods))
     else
         WhatsHere_Toggle()
     end

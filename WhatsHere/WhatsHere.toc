@@ -1,6 +1,6 @@
 ## Interface: 16001
 ## Title: What's Here
-## Notes: Quests to turn in, nearby quest goals, and trainers and recipe vendors worth visiting in your zone – click for a waypoint.
+## Notes: Quests to turn in, nearby quest goals, trainers and recipe vendors in your zone, and a vendor search with a shopping list – click for a waypoint.
 ## Author: Znubbis
 ## Version: 0.2.1
 ## Dependencies: QuestieDB

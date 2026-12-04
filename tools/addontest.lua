@@ -44,7 +44,7 @@ C_Map = {
   GetBestMapForUnit = function() return MAP end,
   GetMapInfo = function(id) return { name = "Map" .. id, mapType = 3, parentMapID = 1411 } end,
   GetPlayerMapPosition = function() return CreateVector2D(0.5, 0.5) end,
-  GetWorldPosFromMapPos = function(ui, v) local x, y = v:GetXY() return 1, CreateVector2D(x * 1000, y * 1000) end,
+  GetWorldPosFromMapPos = function(ui, v) local x, y = v:GetXY() local o = os.getenv("SPREAD") and (ui % 50) * 3000 or 0 return 1, CreateVector2D(x * 1000 + o, y * 1000) end,
   CanSetUserWaypointOnMap = function() return true end, SetUserWaypoint = function(p) print("WAYPOINT", p.map, p.x, p.y) end,
 }
 UiMapPoint = { CreateFromCoordinates = function(m, x, y) return { map = m, x = x, y = y } end }
@@ -60,6 +60,8 @@ C_QuestLog = {
   GetQuestObjectives = function(q) return objectives[q] or {} end,
 }
 SlashCmdList = {}
+UnitLevel = function() return tonumber(os.getenv("LEVEL") or 30) end
+GetItemCount = function(id) return id == 3030 and 1200 or 0 end
 debugprofilestop = function() return os.clock() * 1000 end
 NaowhForever = {}
 dofile(os.getenv("NAOWH") .. "/Data/RecipeData.lua")
@@ -84,13 +86,13 @@ WhatsHereFrame:Show()
 local rows = {}
 for _, f in ipairs(frames) do if f.kind == "frame" and rawget(f, "entry") then rows[#rows+1] = f end end
 for _, r in ipairs(rows) do
-  local e = r.entry
+  local e = rawget(r, "entry")
   if e.header then print(("== %s (%s)"):format(e.text, tostring(e.count)))
   else print(("  %s | %s | %s | loc=%s"):format(e.kind, e.title or e.name, e.who or e.sub or e.what and (tostring(e.progress) .. " / " .. e.what) or "", e.loc and (e.loc.ui .. " " .. e.loc.x .. "," .. e.loc.y .. (e.loc.here and " here" or "")) or "nil")) end
 end
-rows[2].scripts.OnClick(rows[2])
-for _, r in ipairs(rows) do local e = r.entry if e.kind == "vendor" then for _, x in ipairs(e.recipes) do print("    recipe", x.id, x.name) end end end
-for _, r in ipairs(rows) do local e = r.entry if e.kind == "trainer" then local o = e.offer
+for _, r in ipairs(rows) do local e = rawget(r, "entry") if e and not e.header then r.scripts.OnClick(r, "LeftButton") break end end
+for _, r in ipairs(rows) do local e = rawget(r, "entry") if e and e.kind == "vendor" then for _, x in ipairs(e.recipes) do print("    recipe", x.id, x.name) end end end
+for _, r in ipairs(rows) do local e = rawget(r, "entry") if e and e.kind == "trainer" then local o = e.offer
   print("    trainer", e.name, o and ("rank=" .. tostring(o.rank and o.rank.name) .. " recipes=" .. #o.recipes .. " cost=" .. o.cost) or "no data") end end
 -- fold / unfold through the title bar click
 local bar for _, f in ipairs(frames) do if rawget(f, "scripts").OnMouseUp and rawget(f, "scripts").OnDragStart then bar = f end end
@@ -99,4 +101,77 @@ bar.scripts.OnMouseUp(bar, "LeftButton") print("unfolded:", WhatsHereDB.windowCo
 print("expanded sub:", WhatsHereFrame.sub.text, "icon shown:", WhatsHereFrame.questIcon.shown)
 bar.scripts.OnMouseUp(bar, "LeftButton") print("folded sub:", WhatsHereFrame.sub.text)
 -- right-click save toggle on the first goal row
-for _, r in ipairs(rows) do local e = r.entry if e and e.kind == "goal" then r.IsMouseOver = function() return false end r.scripts.OnClick(r, "RightButton") print("saved after right-click:", WhatsHereCharDB.saved[e.quest]) break end end
+for _, r in ipairs(rows) do local e = rawget(r, "entry") if e and e.kind == "goal" then r.IsMouseOver = function() return false end r.scripts.OnClick(r, "RightButton") print("saved after right-click:", WhatsHereCharDB.saved[e.quest]) break end end
+
+-- SHOP=1: vendor search and shopping list
+if os.getenv("SHOP") then
+  local function dump(label)
+    for _, f in ipairs(timers) do f() end timers = {}
+    print("---- " .. label)
+    for _, f in ipairs(frames) do
+      local e = rawget(f, "entry")
+      if e and f.shown then
+        if e.header then print(("== %s (%s)"):format(e.text, tostring(e.count)))
+        else print(("  %s | %s | %s | %s | %s"):format(e.kind, tostring(e.name), tostring(e.who), e.loc and (e.loc.zoneName or "?") .. " " .. tostring(e.loc.dist and math.floor(e.loc.dist)) or "nil",
+          (e.cat and ("cat=" .. e.cat.key) or "") .. (e.fav and " fav" or "") .. " count=" .. tostring(e.count))) end
+      end
+    end
+  end
+  local t = os.clock()
+  SlashCmdList.WHATSHERE(os.getenv("Q") or "find arrow")
+  for _, f in ipairs(timers) do f() end timers = {}
+  dump("search " .. ("%.1f ms"):format((os.clock() - t) * 1000))
+  -- right-click the category row and the first plain item → favourites
+  WhatsHereFrame.GetTop = function() return 500 end
+  GameTooltip.AddLine = function(_, t) print("TT", t) end
+  GameTooltip.AddDoubleLine = function(_, a, b) print("TT", a, "|", b) end
+  GameTooltip.SetItemByID = function(_, id) print("TT item", id) end
+  for _, f in ipairs(frames) do local e = rawget(f, "entry") if e and f.shown and e.kind == "item" then f.GetTop = function() return 400 end f.scripts.OnEnter(f) break end end
+  for _, f in ipairs(frames) do local e = rawget(f, "entry") if e and f.shown and e.kind == "item" and e.cat then f.IsMouseOver = function() return false end f.scripts.OnClick(f, "RightButton") break end end
+  for _, f in ipairs(frames) do local e = rawget(f, "entry") if e and f.shown and e.kind == "item" and not e.cat then f.IsMouseOver = function() return false end f.scripts.OnClick(f, "RightButton") break end end
+  SlashCmdList.WHATSHERE("find water")
+  dump("water")
+  SlashCmdList.WHATSHERE("find")
+  for _, f in ipairs(timers) do f() end timers = {}
+  if WhatsHereDB.windowCollapsed then SlashCmdList.WHATSHERE("find") end
+  dump("cleared; favs=" .. #WhatsHereCharDB.favs)
+  for _, f in ipairs(frames) do local e = rawget(f, "entry") if e and f.shown and e.kind == "item" then f.scripts.OnClick(f, "LeftButton") break end end
+  local t2 = os.clock() for _ = 1, 20 do WhatsHereFrame.scripts.OnShow() end print(("20 refreshes: %.1f ms each"):format((os.clock() - t2) * 50))
+end
+
+-- STOCK=1: expand an item's vendors, then visit a merchant that doesn't sell it (Undercity 1458: Crystal Vial)
+if os.getenv("STOCK") then
+  local function run() for _, f in ipairs(timers) do f() end timers = {} end
+  local function dump(label)
+    run()
+    print("---- " .. label)
+    local list = {}
+    for _, f in ipairs(frames) do local e = rawget(f, "entry") if e and f.shown then list[#list + 1] = { f = f, e = e } end end
+    for _, r in ipairs(list) do local e = r.e
+      if e.header then print("== " .. e.text) else print(("  %s | %s | %s | %s | here=%s %s"):format(e.kind, e.name, tostring(e.who), e.loc and (e.loc.here and math.floor(e.loc.dist or -1) or e.loc.zoneName) or "nil", tostring(e.hereCount), e.checked and "CHECKED" or "")) end
+      print("      line2: " .. tostring(r.f.line2.text))
+    end
+    return list
+  end
+  strsplit = function(sep, str) local t = {} for p in (str .. sep):gmatch("(.-)%" .. sep) do t[#t + 1] = p end return unpack(t) end
+  SlashCmdList.WHATSHERE("find crystal vial")
+  local list = dump("search")
+  for _, r in ipairs(list) do if r.e.kind == "item" then r.f.scripts.OnClick(r.f, "LeftButton") break end end
+  list = dump("expanded")
+  -- open Daniel Bartlett (4561): sells Empty/Leaded Vial and a made-up 2nd item, not Crystal Vial
+  UnitGUID = function() return "Creature-0-1-0-1-4561-0000000001" end
+  local items = { 3371, 3372, 2320 }
+  GetMerchantNumItems = function() return #items end
+  GetMerchantItemID = function(i) return items[i] end
+  C_Item.GetItemInfoInstant = function() return nil, nil, nil, nil, nil, 7 end
+  local ev = frames[1]
+  ev.scripts.OnEvent(ev, "MERCHANT_SHOW")
+  SlashCmdList.WHATSHERE("find")
+  SlashCmdList.WHATSHERE("find crystal vial")
+  dump("after visiting Bartlett")
+  print("stock saved:", WhatsHereDB.stock[4561] and WhatsHereDB.stock[4561][3371])
+  SlashCmdList.WHATSHERE("find leaded vial")
+  list = dump("leaded vial")
+  for _, r in ipairs(list) do if r.e.kind == "item" then r.f.scripts.OnClick(r.f, "LeftButton") break end end
+  dump("leaded expanded")
+end

@@ -1,5 +1,16 @@
 # What's Here
 
+## Unreleased
+- **Vendor search**: type in the search box at the top of the list (or `/wh find <name>`) to see which vendors sell an item, nearest first, across zone borders, your faction only. Click a result for a waypoint to the nearest vendor; hover to see the other vendors.
+- **Every vendor in the zone**: click an item (or a service like "stable") to set a waypoint to the nearest one and fold out all the others in your zone, nearest first ("+3 more here"). Click again to fold it away.
+- **Learns real vendor stock**: when you open a vendor, What's Here remembers what it actually sells. A vendor that QuestieDB lists wrongly (for example Daniel Bartlett in Undercity for Crystal Vial) disappears from the results once you have opened it, and vendors selling something QuestieDB doesn't know about are added. Vendors you have checked are marked "seen selling it".
+- **Shopping list**: right-click a search result to add it to Shopping. It stays at the top in every zone and shows the nearest vendor and how many you have.
+- **Nearest stable master, innkeeper, flight master, repair, banker or auctioneer**: type "stable", "inn", "flight", "repair", "bank" or "auction" in the search box. Right-click to keep it in Shopping.
+- **Best for your level**: searching "arrows", "bullets", "drink" or "food" also offers a category that always picks the best one you can use at your level (Sharp Arrow → Razor Arrow → Jagged Arrow …) from the nearest vendor. Add it to Shopping and it moves up as you level.
+- **Settings window** (gear button, right-click the title bar, or `/wh config`): which way the list opens, background transparency, which sections to show, and reset window position.
+- **Choose which way the list opens**: down, up, to the right or to the left. Sideways, the folded window becomes a slim standing tab and the list slides out beside it. Folding and resizing keep the title bar where it is.
+- **Recipe prices** in the list: per recipe and a total per vendor. The price is exact once you have opened that vendor (it is remembered, including reputation discounts) or when NaowhForever lists it; otherwise it is estimated from the item's sell price and marked with ~.
+
 ## 0.2.1
 - First release on CurseForge. Same features as 0.2.0.
 
