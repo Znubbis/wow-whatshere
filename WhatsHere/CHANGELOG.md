@@ -1,6 +1,6 @@
 # What's Here
 
-## Unreleased
+## 0.3.0
 - **Vendor search**: type in the search box at the top of the list (or `/wh find <name>`) to see which vendors sell an item, nearest first, across zone borders, your faction only. Click a result for a waypoint to the nearest vendor; hover to see the other vendors.
 - **Every vendor in the zone**: click an item (or a service like "stable") to set a waypoint to the nearest one and fold out all the others in your zone, nearest first ("+3 more here"). Click again to fold it away.
 - **Learns real vendor stock**: when you open a vendor, What's Here remembers what it actually sells. A vendor that QuestieDB lists wrongly (for example Daniel Bartlett in Undercity for Crystal Vial) disappears from the results once you have opened it, and vendors selling something QuestieDB doesn't know about are added. Vendors you have checked are marked "seen selling it".
