@@ -1,6 +1,6 @@
 # What's Here
 
-## Unreleased
+## 0.4.0
 - **More recipe vendors**: the Recipes section also uses NaowhForever_Professions' list of where recipes are sold, which knows new Forever recipes QuestieDB has no vendor for (35 recipes, for example Qia's Recipe: Savory Stag Sliders in Winterspring). Recipes you have seen at a vendor are added too.
 - **Star on the NPC you click**: when you are within about 60 yards of an NPC in the list (trainer, vendor, service, turn-in NPC), clicking its row also targets it and puts a star raid marker on it, so you can spot it in a crowd. Works out of combat only, because WoW only lets this happen from your own click. It can be switched off in the settings ("Target and star a nearby NPC").
 
