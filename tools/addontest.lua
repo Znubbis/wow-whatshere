@@ -1,13 +1,16 @@
 -- Run the addon against real QuestieDB with mocked WoW UI/API. args: questiedbDir toolsDir addonLua uiMapId
+io.stdout:setvbuf("no")
 dofile(arg[2] .. "/encoding.lua")
 LibQuestieDB = dofile(arg[2] .. "/harness.lua")
 local MAP = tonumber(arg[4] or 1454)
 bit = require("bit"); loadstring = loadstring
 local timers, frames, texts = {}, {}, {}
 C_Timer = { After = function(_, f) timers[#timers+1] = f end }
+InCombatLockdown = function() return COMBAT end
 local function stub(kind)
   local o = { scripts = {}, shown = kind ~= "toplevel", kind = kind }
   return setmetatable(o, { __index = function(t, k)
+    if k == "row" then return nil end
     if k == "SetScript" then return function(self, n, f) self.scripts[n] = f end end
     if k == "GetHeight" then return function() return 440 end end
     if k == "GetFrameLevel" then return function() return 1 end end
@@ -23,6 +26,13 @@ local function stub(kind)
     if k == "CreateAnimationGroup" or k == "CreateAnimation" then return function() return stub("anim") end end
     if k == "GetPoint" then return function() return "RIGHT", nil, "RIGHT", 0, 0 end end
     if k == "RegisterEvent" then return function() end end
+    if k == "GetEffectiveScale" then return function() return 1 end end
+    if k == "GetTop" or k == "GetRight" then return function() return 500 end end
+    if k == "GetLeft" or k == "GetBottom" then return function() return 100 end end
+    if k == "GetRect" then return function() return 10, 20, 300, 30 end end
+    if k == "IsMouseOver" then return function(self) return rawget(self, "mouse") end end
+    if k == "SetAttribute" then return function(self, n, v) rawset(self, "attr_" .. n, v) end end
+    if k == "IsOwned" then return function() return true end end
     return function() end
   end })
 end
@@ -33,8 +43,8 @@ geterrorhandler = function() return function(e) print("ERROR", e) end end
 GetTime = function() return os.clock() end
 UnitFactionGroup = function() return "Horde" end
 ITEM_SPELL_KNOWN = "Already known"
-GetProfessions = function() return 1, 2 end
-GetProfessionInfo = function(i) if i == 1 then return "Leatherworking", 0, LW_RANK, 150, 0, 0, 165 elseif os.getenv("ALCH") then return "Alchemy", 0, tonumber(os.getenv("ALCH")), 225, 0, 0, 171 else return "Skinning", 0, 110, 150, 0, 0, 393 end end
+GetProfessions = function() if os.getenv("COOK") then return 1, 2, nil, nil, 5 end return 1, 2 end
+GetProfessionInfo = function(i) if i == 5 then return "Cooking", 0, tonumber(os.getenv("COOK")), 300, 0, 0, 185 end if i == 1 then return "Leatherworking", 0, LW_RANK, 150, 0, 0, 165 elseif os.getenv("ALCH") then return "Alchemy", 0, tonumber(os.getenv("ALCH")), 225, 0, 0, 171 else return "Skinning", 0, 110, 150, 0, 0, 393 end end
 IsPlayerSpell = function(id) return id < 5000 end
 C_Spell = { GetSpellName = function(id) return "Spell" .. id end }
 GetCoinTextureString = function(c) return c .. "c" end
@@ -64,7 +74,12 @@ UnitLevel = function() return tonumber(os.getenv("LEVEL") or 30) end
 GetItemCount = function(id) return id == 3030 and 1200 or 0 end
 debugprofilestop = function() return os.clock() * 1000 end
 NaowhForever = {}
-dofile(os.getenv("NAOWH") .. "/Data/RecipeData.lua")
+do -- Naowh 1.9.7 moved RecipeData into NaowhForever_ProfessionsData (load on demand)
+  local d = os.getenv("NAOWH")
+  local f = io.open(d .. "/Data/RecipeData.lua") or io.open(d .. "/RecipeData.lua")
+  if f then f:close() end
+  dofile(io.open(d .. "/Data/RecipeData.lua") and (d .. "/Data/RecipeData.lua") or (d .. "/RecipeData.lua"))
+end
 LW_RANK = tonumber(os.getenv("LW") or 120)
 local S = { Shell = function() print("SKIN Shell") end, Font = function() end, GetAccentColor = function() return 0.05, 0.82, 0.62 end, OnLooksChanged = function() end }
 EllesmereUI = { RegisterSkin = function(n, f) print("SKIN register", n) f(S) end }
@@ -174,4 +189,64 @@ if os.getenv("STOCK") then
   list = dump("leaded vial")
   for _, r in ipairs(list) do if r.e.kind == "item" then r.f.scripts.OnClick(r.f, "LeftButton") break end end
   dump("leaded expanded")
+end
+
+-- MARK=1: secure marker button over a nearby NPC row (Undercity 1458: stable master)
+if os.getenv("MARK") then
+  local function run() for _, f in ipairs(timers) do f() end timers = {} end
+  SlashCmdList.WHATSHERE("find stable")
+  run()
+  WhatsHereFrame.list.mouse = true
+  local row
+  for _, f in ipairs(frames) do local e = rawget(f, "entry") if e and f.shown and e.kind == "npc" and e.loc then row = f break end end
+  local ui = row.entry.loc.ui
+  C_Map.GetBestMapForUnit = function() return ui end -- stand in the stable master's zone
+  SlashCmdList.WHATSHERE("find")
+  SlashCmdList.WHATSHERE("find stable")
+  run()
+  for _, f in ipairs(frames) do local e = rawget(f, "entry") if e and f.shown and e.kind == "npc" and e.loc then row = f break end end
+  local e = row.entry
+  print("row:", e.kind, e.who, e.loc.ui, e.loc.x, e.loc.y, "here", e.loc.here)
+  local function at(dx) C_Map.GetPlayerMapPosition = function() return CreateVector2D(e.loc.x / 100 + dx, e.loc.y / 100) end end
+  local function hover()
+    row.mouse = true
+    row.scripts.OnEnter(row)
+    local b = _G.WhatsHereMarkButton
+    return b and b.shown, b and rawget(b, "attr_macrotext1")
+  end
+  at(0.003) -- 3 yd in the mock world
+  print("near:", hover())
+  local b = WhatsHereMarkButton
+  print("type1:", rawget(b, "attr_type1"))
+  b.scripts.PostClick(b, "LeftButton", true)
+  print("down click ignored (no waypoint above)")
+  b.scripts.PostClick(b, "LeftButton", false)
+  b.scripts.OnLeave(b)
+  print("after leave shown:", b.shown)
+  at(0.2) -- 200 yd
+  print("far:", hover())
+  at(0.003)
+  print("near again:", hover())
+  COMBAT = true
+  print("combat hover keeps:", hover())
+  local ev = frames[1]
+  COMBAT = false
+  ev.scripts.OnEvent(ev, "PLAYER_REGEN_DISABLED")
+  print("after REGEN_DISABLED shown:", b.shown)
+  WhatsHereDB.noMark = true
+  print("disabled:", hover())
+  WhatsHereDB.noMark = nil
+  -- seller rows (Crystal Vial vendors in Undercity) get it too
+  C_Map.GetBestMapForUnit = function() return 1458 end
+  SlashCmdList.WHATSHERE("find")
+  SlashCmdList.WHATSHERE("find crystal vial")
+  run()
+  for _, f in ipairs(frames) do local x = rawget(f, "entry") if x and f.shown and x.kind == "item" then x.loc.dist = 0 f.scripts.OnClick(f, "LeftButton") break end end
+  run()
+  for _, f in ipairs(frames) do local x = rawget(f, "entry") if x and f.shown and not x.header then print("  row", x.kind, x.name, x.who, x.loc and x.loc.ui, x.loc and x.loc.here) end end
+  for _, f in ipairs(frames) do local x = rawget(f, "entry") if x and f.shown and x.kind == "seller" and x.loc.here then
+    row, e = f, x
+    at(0.002)
+    print("seller", x.name, hover())
+    break end end
 end

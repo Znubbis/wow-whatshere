@@ -40,6 +40,7 @@ The window opens by itself the first time.
 - The eye button changes transparency quickly: click to step through the levels, or scroll on it for fine control.
 - Click a section header to collapse it.
 - Right-click a quest row to save it or remove it from Saved.
+- When you are within about 60 yards of an NPC in the list, clicking its row also targets it and puts a star raid marker on it (out of combat only). Switch it off in the settings under "Click".
 - Type in the search box (or `/wh find <name>`) to search vendor items; Esc or the × clears it and brings the normal list back. Right-click a result to add it to or remove it from Shopping. The search box and the Shopping section can be switched off in the settings.
 - Position, size, transparency, and the open or folded state are remembered.
 - `/wh reset` puts the window back to its default place and size. `/wh status` shows whether the database index is ready and how many trainers and recipe vendors it found. `/wh perf` shows how much time the addon has used since the last `/wh perf`.
@@ -51,6 +52,7 @@ The window opens by itself the first time.
 - Quest progress is matched to goals by name. If the game's objective text doesn't mention the mob or item, that goal stays listed until the whole quest is complete.
 - QuestieDB's vendor lists have some mistakes. A vendor wrongly listed for an item is only dropped after you have opened that vendor once (any character, the stock is saved account-wide).
 - Vendor search uses the English item names from QuestieDB, and it doesn't know about limited stock (items a vendor only has a few of, restocked over time).
+- The star marker finds the NPC by its English name: if two NPCs with the same name stand close by, the nearest one gets it. Your current target is replaced when you click a nearby NPC.
 - The data is only as good as QuestieDB and NaowhForever_Professions. If an NPC is missing or misplaced, please report the NPC name and zone.
 
 ## Feedback

@@ -11,7 +11,7 @@ for _, id in ipairs(N.GetAllIds()) do
 end
 for _, id in ipairs(I.GetAllIds()) do
   local n = I.name(id)
-  if n and n:find("Nature Protection") then
+  if n and n:lower():find((arg[4] or "Nature Protection"):lower(), 1, true) then
     local v = I.vendors(id)
     print("ITEM", id, n, "class", I.class(id), "sub", I.subClass(id), "spell", I.teachesSpell(id), "vendors", v and table.concat(v, ","))
   end

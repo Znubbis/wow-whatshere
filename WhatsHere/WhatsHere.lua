@@ -78,7 +78,8 @@ local function PerfAdd(key, ms) perf.t[key] = (perf.t[key] or 0) + ms end
 local function PerfCount(key) perf.c[key] = (perf.c[key] or 0) + 1 end
 local playerFaction = "A"
 local zones = { areaToUi = {}, uiToArea = {}, parent = {} }
-local index = { state = "waiting", trainers = {}, vendors = {}, goods = {}, goodsById = {}, services = {} }
+local index = { state = "waiting", trainers = {}, vendors = {}, goods = {}, goodsById = {}, services = {},
+    recipeById = {} }
 local query = "" -- search text, lower case
 local mySkills = {}
 local npcCache, objCache, knownCache = {}, {}, {}
@@ -87,6 +88,8 @@ local rows, model, offset = {}, {}, 0
 local frame
 local Refresh
 local LearnStock, ApplyAllStock -- vendor stock seen at merchants, defined with the search
+local ApplyNaowhVendors -- recipe vendors QuestieDB lacks, from NaowhForever's RecipeData
+local naowhNpcs = {} -- npcId -> Naowh's { id, name, faction, uiMap, x, y } for NPCs QuestieDB lacks
 local PlaceTitle, IsSide -- window layout helpers, defined with the window
 
 local function Print(msg)
@@ -136,6 +139,15 @@ local function NpcInfo(id)
             zone = N.zoneID(id),
             faction = N.friendlyToFaction(id),
         }
+        -- New Forever NPCs that QuestieDB doesn't have yet: Naowh's name, faction and spot.
+        local nw = naowhNpcs[id]
+        local area = nw and nw[4] and zones.uiToArea[nw[4]]
+        if area and type(c.spawns) ~= "table" then
+            c.name = N.name(id) or nw[2] or c.name
+            c.faction = c.faction or nw[3]
+            c.spawns = { [area] = { { nw[5], nw[6] } } }
+            c.zone = c.zone or area
+        end
         npcCache[id] = c
     end
     return c
@@ -238,6 +250,7 @@ local function BuildIndex()
                 if vendors and #vendors > 0 then
                     local spell = I.teachesSpell(id)
                     local rec = { id = id, skill = line, spell = (spell and spell > 0) and spell or nil, name = I.name(id) }
+                    index.recipeById[id] = rec
                     for _, v in ipairs(vendors) do
                         local list = index.vendors[v]
                         if not list then
@@ -265,6 +278,7 @@ local function BuildIndex()
             end
             if coroutine.status(co) == "dead" then
                 index.state = "ready"
+                ApplyNaowhVendors()
                 ApplyAllStock()
                 self:SetScript("OnUpdate", nil)
                 wipe(zoneCache)
@@ -400,13 +414,13 @@ local function CollectTurnIns(cur)
             local e = { kind = "quest", quest = q, title = info.title or ("Quest " .. q), level = info.level }
             local fb = LQ.Quest.finishedBy(q)
             if type(fb) == "table" then
-                local function consider(target)
+                local function consider(target, npc)
                     local s = BestSpawn(target.spawns, cur, target.zone)
-                    if s and Better(s, e.loc) then e.loc, e.who = s, target.name end
-                    e.who = e.who or target.name
+                    if s and Better(s, e.loc) then e.loc, e.who, e.whoNpc = s, target.name, npc end
+                    if not e.who then e.who, e.whoNpc = target.name, npc end
                 end
-                for _, id in ipairs(fb[1] or {}) do consider(NpcInfo(id)) end
-                for _, id in ipairs(fb[2] or {}) do consider(ObjInfo(id)) end
+                for _, id in ipairs(fb[1] or {}) do consider(NpcInfo(id), true) end
+                for _, id in ipairs(fb[2] or {}) do consider(ObjInfo(id), false) end
             end
             if e.loc then e.loc.zoneName = ZoneName(e.loc.ui) end
             out[#out + 1] = e
@@ -972,42 +986,98 @@ end
 local catItems = {}
 local searchCache = { text = nil, list = nil, more = 0 }
 
--- Add a vendor seen selling items QuestieDB doesn't credit it with (new item entries if needed).
+do -- stock and Naowh vendor merging (own block: the main chunk is near Lua's 200-local limit)
+-- Credit `npc` with selling `itemId` in the vendor search (a new item entry if needed).
+local function AddSeller(itemId, npc)
+    local g = index.goodsById[itemId]
+    if not g then
+        local name = LQ.Item.name(itemId)
+        if not name then return false end
+        g = { id = itemId, name = name, lname = name:lower(), class = LQ.Item.class(itemId),
+            sub = LQ.Item.subClass(itemId), req = LQ.Item.requiredLevel(itemId) or 0,
+            ilvl = LQ.Item.itemLevel(itemId) or 0, v = {} }
+        index.goods[#index.goods + 1] = g
+        index.goodsById[itemId] = g
+    end
+    for _, v in ipairs(g.v) do
+        if v == npc then return false end
+    end
+    local v = { unpack(g.v) } -- QuestieDB's own table stays untouched
+    v[#v + 1] = npc
+    g.v = v
+    return true
+end
+
+-- Credit `npc` with selling the recipe `itemId` in the Recipes section.
+local function AddRecipeVendor(npc, itemId, line, spell)
+    local rec = index.recipeById[itemId]
+    if not rec then
+        local I = LQ.Item
+        line = line or (I.class(itemId) == RECIPE_CLASS and SUB_TO_SKILL[I.subClass(itemId) or -1])
+        if not line then return false end
+        local ts = I.teachesSpell(itemId)
+        rec = { id = itemId, skill = line, spell = (ts and ts > 0) and ts or nil, name = I.name(itemId) }
+        index.recipeById[itemId] = rec
+    end
+    rec.spell = rec.spell or spell
+    local list = index.vendors[npc]
+    if not list then
+        list = {}
+        index.vendors[npc] = list
+    end
+    for _, r in ipairs(list) do
+        if r == rec then return false end
+    end
+    list[#list + 1] = rec
+    return true
+end
+
+local function StockChanged()
+    wipe(catItems)
+    wipe(zoneCache)
+    searchCache.text = nil
+end
+
+-- Add a vendor seen selling items QuestieDB doesn't credit it with.
 LearnStock = function(npc, stock)
     if index.state ~= "ready" then return end
     local changed = false
     for itemId in pairs(stock) do
-        local g = index.goodsById[itemId]
-        if not g then
-            local name = LQ.Item.name(itemId)
-            if name then
-                g = { id = itemId, name = name, lname = name:lower(), class = LQ.Item.class(itemId),
-                    sub = LQ.Item.subClass(itemId), req = LQ.Item.requiredLevel(itemId) or 0,
-                    ilvl = LQ.Item.itemLevel(itemId) or 0, v = {} }
-                index.goods[#index.goods + 1] = g
-                index.goodsById[itemId] = g
-            end
-        end
-        if g then
-            local found = false
-            for _, v in ipairs(g.v) do
-                if v == npc then
-                    found = true
-                    break
+        if AddSeller(itemId, npc) then changed = true end
+        if AddRecipeVendor(npc, itemId) then changed = true end
+    end
+    if changed then StockChanged() end
+end
+
+-- NaowhForever_Professions lists where each recipe is sold, including new Forever recipes that
+-- QuestieDB has no vendor for (Qia's Recipe: Savory Stag Sliders). Reading RecipeData makes
+-- Naowh load its load-on-demand data addon.
+ApplyNaowhVendors = function()
+    local ns = _G.NaowhForever
+    local ok, rd = pcall(function() return ns and ns.RecipeData end)
+    if not ok or type(rd) ~= "table" then return end
+    local changed = false
+    for line, data in pairs(rd) do
+        if SKILLS[line] and type(data) == "table" then
+            for _, r in ipairs(data.recipes or {}) do
+                if r.recipe and type(r.vendors) == "table" then
+                    for _, v in ipairs(r.vendors) do
+                        local npc = v[1]
+                        if npc then
+                            if not naowhNpcs[npc] then
+                                naowhNpcs[npc] = v
+                                npcCache[npc] = nil
+                            end
+                            if AddRecipeVendor(npc, r.recipe, line, r.spell) then changed = true end
+                            if AddSeller(r.recipe, npc) then changed = true end
+                        end
+                    end
                 end
             end
-            if not found then
-                local v = { unpack(g.v) } -- QuestieDB's own table stays untouched
-                v[#v + 1] = npc
-                g.v = v
-                changed = true
-            end
         end
     end
-    if changed then
-        wipe(catItems)
-        searchCache.text = nil
-    end
+    if changed then StockChanged() end
+end
 end
 
 ApplyAllStock = function()
@@ -1606,6 +1676,8 @@ local function IconButton(parent, texture, size, tooltip)
     return b
 end
 
+local RowClick, PlaceMark -- below: row clicks and the raid-marker button
+
 local function CreateRow(i)
     local body, list = frame.body, frame.list
     local row = CreateFrame("Button", nil, body)
@@ -1637,40 +1709,144 @@ local function CreateRow(i)
     row.rule:SetHeight(1)
     row.rule:SetPoint("BOTTOMLEFT", 0, 3)
     row.rule:SetPoint("BOTTOMRIGHT", 0, 3)
-    row:SetScript("OnClick", function(self, button)
-        local e = self.entry
-        if not e then return end
-        if button == "RightButton" then
-            if e.kind == "item" or e.kind == "npc" then
-                ToggleFav(e)
-            elseif e.quest then
-                local now = not charDb.saved[e.quest] or nil
-                charDb.saved[e.quest] = now
-                Print((now and "saved: " or "removed from Saved: ") .. e.title)
-            else
-                return
-            end
-            Refresh()
-            if self:IsMouseOver() and self.entry then RowTooltip(self) end
-            return
-        end
-        if e.header then
-            if not e.count then return end -- notes and the search title don't fold
-            db.collapsed[e.key] = not db.collapsed[e.key] or nil
-            Refresh()
-        else
-            SetWaypoint(e)
-            if e.sellers then
-                local k = ExpandKey(e)
-                expanded[k] = not expanded[k] or nil
-                Refresh()
-            end
-        end
+    row:SetScript("OnClick", RowClick)
+    row:SetScript("OnEnter", function(self)
+        RowTooltip(self)
+        PlaceMark(self)
     end)
-    row:SetScript("OnEnter", RowTooltip)
     row:SetScript("OnLeave", GameTooltip_Hide)
     rows[i] = row
     return row
+end
+
+-- Left-click: waypoint (+ fold out the vendors); right-click: favourite / Saved.
+function RowClick(self, button)
+    local e = self.entry
+    if not e then return end
+    if button == "RightButton" then
+        if e.kind == "item" or e.kind == "npc" then
+            ToggleFav(e)
+        elseif e.quest then
+            local now = not charDb.saved[e.quest] or nil
+            charDb.saved[e.quest] = now
+            Print((now and "saved: " or "removed from Saved: ") .. e.title)
+        else
+            return
+        end
+        Refresh()
+        if self:IsMouseOver() and self.entry then RowTooltip(self) end
+        return
+    end
+    if e.header then
+        if not e.count then return end -- notes and the search title don't fold
+        db.collapsed[e.key] = not db.collapsed[e.key] or nil
+        Refresh()
+    else
+        SetWaypoint(e)
+        if e.sellers then
+            local k = ExpandKey(e)
+            expanded[k] = not expanded[k] or nil
+            Refresh()
+        end
+    end
+end
+
+-- Raid marker on click. Forever does not let addons call SetRaidTarget, so a secure macro button
+-- lies over the hovered NPC row while that NPC is close, and the click itself runs
+-- /targetexact + /tm (out of combat only; secure frames can't move in combat).
+local MARK_RANGE = 60 -- yards from the NPC's known spawn
+local MARK_ICON = 1 -- star; "!" below keeps a second click from taking it off again
+local markBtn
+
+local function MarkName(e)
+    if not e or e.header or not e.loc then return end
+    local k = e.kind
+    if k == "trainer" or k == "vendor" or k == "seller" then return e.name end
+    if k == "npc" or k == "item" or (k == "quest" and e.whoNpc) then return e.who end
+end
+
+local function MarkMacro(e)
+    if db.noMark then return end
+    local name, loc = MarkName(e), e and e.loc
+    if not (name and loc.here) then return end
+    local d = Distance(CurrentZone(), loc.ui, loc.x, loc.y)
+    if not d or d > MARK_RANGE then return end
+    return ("/cleartarget\n/targetexact %s\n/tm !%d"):format(name, MARK_ICON)
+end
+
+local function HideMark()
+    if not (markBtn and markBtn:IsShown()) or InCombatLockdown() then return end
+    if markBtn.row then markBtn.row:UnlockHighlight() end
+    markBtn.row = nil
+    markBtn:Hide()
+end
+
+local function CreateMarkButton()
+    -- Parented to UIParent and placed by absolute coordinates: anchoring it to our rows would
+    -- make the whole window protected in combat.
+    local b = CreateFrame("Button", "WhatsHereMarkButton", UIParent, "SecureActionButtonTemplate")
+    markBtn = b
+    b:RegisterForClicks("AnyUp", "AnyDown") -- the template fires on up or down by ActionButtonUseKeyDown
+    b:SetAttribute("type1", "macro")
+    b:SetScript("PostClick", function(self, button, down)
+        if down or not self.row then return end
+        RowClick(self.row, button)
+    end)
+    b:SetScript("OnEnter", function(self)
+        if not self.row then return end
+        RowTooltip(self.row)
+        if GameTooltip:IsOwned(self.row) then
+            GameTooltip:AddLine("Click also targets it and puts a star on it", 0.5, 0.8, 1)
+            GameTooltip:Show()
+        end
+    end)
+    b:SetScript("OnLeave", function()
+        GameTooltip_Hide()
+        HideMark()
+    end)
+    b:EnableMouseWheel(true)
+    b:SetScript("OnMouseWheel", function(_, delta)
+        local f = frame.body:GetScript("OnMouseWheel")
+        if f then f(frame.body, delta) end
+    end)
+    b:Hide()
+end
+
+-- Puts the marker button over `row` when its NPC is close enough; otherwise takes it away.
+PlaceMark = function(row)
+    if InCombatLockdown() then return end
+    local macro = row and row:IsShown() and row:IsMouseOver() and MarkMacro(row.entry)
+    if not macro then
+        HideMark()
+        return
+    end
+    if not markBtn then CreateMarkButton() end
+    if markBtn.row and markBtn.row ~= row then markBtn.row:UnlockHighlight() end
+    markBtn.row = row
+    markBtn:SetAttribute("macrotext1", macro)
+    local s = row:GetEffectiveScale() / markBtn:GetEffectiveScale()
+    local l, b, w, h = row:GetRect()
+    markBtn:ClearAllPoints()
+    markBtn:SetPoint("BOTTOMLEFT", UIParent, "BOTTOMLEFT", l * s, b * s)
+    markBtn:SetSize(w * s, h * s)
+    markBtn:SetFrameStrata(frame:GetFrameStrata())
+    markBtn:SetFrameLevel(row:GetFrameLevel() + 10)
+    row:LockHighlight()
+    markBtn:Show()
+end
+
+-- After a render the hovered row may hold another entry, or its NPC may have come in range.
+local function UpdateMark()
+    if InCombatLockdown() then return end
+    if frame.list:IsMouseOver() then
+        for _, row in ipairs(rows) do
+            if row:IsShown() and row:IsMouseOver() then
+                PlaceMark(row)
+                return
+            end
+        end
+    end
+    HideMark()
 end
 
 local function VisibleRows()
@@ -1826,7 +2002,7 @@ local function Render()
     else
         thumb:Hide()
         frame.status:SetText(query ~= "" and "Click: waypoint · Right-click: Shopping" or "Click a row for a waypoint")
-    end
+    end    UpdateMark()
 end
 
 function Refresh()
@@ -2326,6 +2502,7 @@ local function UpdateConfig()
     configUpdating = nil
     config.opacityValue:SetText(("%d %%"):format((db.opacity or 1) * 100 + 0.5))
     for _, cb in ipairs(config.checks) do cb:SetChecked(not db.hidden[cb.key]) end
+    config.markCheck:SetChecked(not db.noMark)
 end
 
 local function PlaceConfig()
@@ -2462,6 +2639,23 @@ local function CreateConfig()
     end
     y = y - 8
 
+    Heading("Click")
+    local mc = CreateFrame("CheckButton", nil, c, "UICheckButtonTemplate")
+    c.markCheck = mc
+    mc:SetSize(20, 20)
+    mc:SetPoint("TOPLEFT", PAD, y + 2)
+    local mtpl = type(mc.Text) == "table" and mc.Text or (type(mc.text) == "table" and mc.text)
+    if mtpl then mtpl:SetText("") end
+    local mlabel = Text(c, "GameFontHighlightSmall")
+    mlabel:SetPoint("LEFT", mc, "RIGHT", 4, 0)
+    mlabel:SetText("Target and star a nearby NPC")
+    mc:SetScript("OnClick", function(self)
+        db.noMark = not self:GetChecked() or nil
+        Refresh()
+    end)
+    if skin and skin.Checkbox then skin.Checkbox(mc) end
+    y = y - 22 - 8
+
     local reset = CreateFrame("Button", nil, c, "UIPanelButtonTemplate")
     reset:SetSize(CFG_W - 2 * PAD, 22)
     reset:SetPoint("TOPLEFT", PAD, y)
@@ -2557,12 +2751,17 @@ events:SetScript("OnEvent", function(_, event, arg1)
         for _, ev in ipairs({ "ZONE_CHANGED_NEW_AREA", "ZONE_CHANGED", "ZONE_CHANGED_INDOORS", "PLAYER_ENTERING_WORLD",
             "QUEST_LOG_UPDATE", "QUEST_TURNED_IN", "QUEST_ACCEPTED", "SKILL_LINES_CHANGED", "LEARNED_SPELL_IN_TAB",
             "NEW_RECIPE_LEARNED", "TRADE_SKILL_LIST_UPDATE", "GET_ITEM_INFO_RECEIVED", "TRAINER_CLOSED",
-            "PLAYER_LEVEL_UP", "QUEST_REMOVED", "MERCHANT_SHOW", "MERCHANT_UPDATE", "BAG_UPDATE_DELAYED" }) do
+            "PLAYER_LEVEL_UP", "QUEST_REMOVED", "MERCHANT_SHOW", "MERCHANT_UPDATE", "BAG_UPDATE_DELAYED",
+            "PLAYER_REGEN_DISABLED" }) do
             pcall(events.RegisterEvent, events, ev)
         end
         perf.since = GetTime()
         C_Timer.After(5, BuildIndex) -- let Questie finish its own startup first
         if db.shown then frame:Show() end
+        return
+    end
+    if event == "PLAYER_REGEN_DISABLED" then -- last moment the secure marker button may be hidden
+        HideMark()
         return
     end
     if event == "MERCHANT_SHOW" or event == "MERCHANT_UPDATE" then ScanMerchant() end

@@ -1,5 +1,9 @@
 # What's Here
 
+## Unreleased
+- **More recipe vendors**: the Recipes section also uses NaowhForever_Professions' list of where recipes are sold, which knows new Forever recipes QuestieDB has no vendor for (35 recipes, for example Qia's Recipe: Savory Stag Sliders in Winterspring). Recipes you have seen at a vendor are added too.
+- **Star on the NPC you click**: when you are within about 60 yards of an NPC in the list (trainer, vendor, service, turn-in NPC), clicking its row also targets it and puts a star raid marker on it, so you can spot it in a crowd. Works out of combat only, because WoW only lets this happen from your own click. It can be switched off in the settings ("Target and star a nearby NPC").
+
 ## 0.3.0
 - **Vendor search**: type in the search box at the top of the list (or `/wh find <name>`) to see which vendors sell an item, nearest first, across zone borders, your faction only. Click a result for a waypoint to the nearest vendor; hover to see the other vendors.
 - **Every vendor in the zone**: click an item (or a service like "stable") to set a waypoint to the nearest one and fold out all the others in your zone, nearest first ("+3 more here"). Click again to fold it away.
