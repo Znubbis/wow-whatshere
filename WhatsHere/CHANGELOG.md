@@ -1,6 +1,6 @@
 # What's Here
 
-## Unreleased
+## 0.5.0
 - **Quest rewards on turn-in rows**: quests ready to turn in show their reward items as small icons (greyed if you can't use them, "1 of 3" when you pick one) and the money. Hover for the full list with names in their quality colour, what you choose between and what you always get, money and XP. Can be switched off in the settings ("Quest rewards").
 - **Reward totals**: the "Turn in here" and "Turn in elsewhere" headers add up the money and XP of all the quests in them.
 
