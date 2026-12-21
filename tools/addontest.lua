@@ -250,3 +250,34 @@ if os.getenv("MARK") then
     print("seller", x.name, hover())
     break end end
 end
+
+-- REWARD=1: quest rewards on turn-in rows (quest 783 is complete in the mock log)
+if os.getenv("REWARD") then
+  local function run() for _, f in ipairs(timers) do f() end timers = {} end
+  local loaded = os.getenv("REWARD") ~= "loading"
+  local choices = { { "Rugged Boots", 132539, 1, 2, true, 1001 }, { "Cloth Robe", 132644, 1, 1, false, 1002 }, { "Leather Gloves", 132952, 1, 2, true, 1003 } }
+  GetNumQuestLogChoices = function(q) return q == 783 and #choices or 0 end
+  GetQuestLogChoiceInfo = function(i, q) local c = choices[i] return loaded and c[1] or nil, c[2], c[3], c[4], c[5], c[6] end
+  GetNumQuestLogRewards = function(q) return q == 783 and 1 or 0 end
+  GetQuestLogRewardInfo = function(i, q) return "Healing Potion", 134830, 3, 1, true, 929 end
+  GetQuestLogRewardMoney = function(q) return q == 783 and 12345 or q == 4641 and 655 or 0 end
+  GetQuestLogRewardXP = function(q) return q == 783 and 450 or q == 4641 and 2100 or 0 end
+  BreakUpLargeNumbers = function(n) return tostring(n):reverse():gsub("(%d%d%d)", "%1,"):reverse():gsub("^,", "") end
+  ITEM_QUALITY_COLORS = { [1] = { hex = "|cffffffff" }, [2] = { hex = "|cff1eff00" } }
+  local lines = {}
+  GameTooltip.AddLine = function(_, t) lines[#lines + 1] = t end
+  GameTooltip.AddDoubleLine = function(_, a, b) lines[#lines + 1] = a .. " | " .. b end
+  SlashCmdList.WHATSHERE("find")
+  run()
+  WhatsHereFrame.scripts.OnShow(WhatsHereFrame)
+  run()
+  for _, f in ipairs(frames) do local e = rawget(f, "entry") if e and f.shown and e.kind == "quest" then
+    print("ROW", e.quest, e.title, "| line2:", f.line2.text)
+    if e.quest == 783 then f.scripts.OnEnter(f) end
+  end end
+  for _, f in ipairs(frames) do local e = rawget(f, "entry") if e and f.shown and e.header then print("HDR", f.header.text) end end
+  for _, l in ipairs(lines) do print("TT", l) end
+  WhatsHereDB.hidden.rewards = true
+  WhatsHereFrame.scripts.OnShow(WhatsHereFrame)
+  for _, f in ipairs(frames) do local e = rawget(f, "entry") if e and f.shown and e.quest == 783 and e.kind == "quest" then print("HIDDEN line2:", f.line2.text) end end
+end

@@ -1,5 +1,9 @@
 # What's Here
 
+## Unreleased
+- **Quest rewards on turn-in rows**: quests ready to turn in show their reward items as small icons (greyed if you can't use them, "1 of 3" when you pick one) and the money. Hover for the full list with names in their quality colour, what you choose between and what you always get, money and XP. Can be switched off in the settings ("Quest rewards").
+- **Reward totals**: the "Turn in here" and "Turn in elsewhere" headers add up the money and XP of all the quests in them.
+
 ## 0.4.0
 - **More recipe vendors**: the Recipes section also uses NaowhForever_Professions' list of where recipes are sold, which knows new Forever recipes QuestieDB has no vendor for (35 recipes, for example Qia's Recipe: Savory Stag Sliders in Winterspring). Recipes you have seen at a vendor are added too.
 - **Star on the NPC you click**: when you are within about 60 yards of an NPC in the list (trainer, vendor, service, turn-in NPC), clicking its row also targets it and puts a star raid marker on it, so you can spot it in a crowd. Works out of combat only, because WoW only lets this happen from your own click. It can be switched off in the settings ("Target and star a nearby NPC").

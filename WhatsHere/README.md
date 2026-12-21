@@ -4,6 +4,7 @@ A small list window for **WoW: Forever** that answers "what can I do around here
 
 - **Turn in**: every quest in your log that is ready to hand in, in any zone, with the NPC (or object) and zone. Quests you can turn in in the zone you are standing in are listed first and flagged with a pulsing **?** in the title bar, even when the window is folded.
 - **Quest goals**: for quests still in progress, the nearest place in your zone to do them (the mob to kill, the object to use, the creature that drops the item, the spot to explore), with your progress.
+- **Rewards**: turn-in rows show the reward items as icons and the money; the tooltip lists every reward with money and XP.
 - **Saved**: right-click any quest row to save it. Saved quests stay at the top in every zone and point to their nearest goal, or to the turn-in NPC once the quest is done. They are saved per character and drop off when you turn the quest in or abandon it.
 - **Trainers**: profession trainers in your current zone, but only for professions you have and only when they can teach you something right now (a new rank or recipes).
 - **Recipes**: vendors in your current zone that sell a recipe you don't know yet and have the skill for.

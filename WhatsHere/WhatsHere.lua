@@ -1375,9 +1375,115 @@ local SECTION = { saved = "saved", questsHere = "turnins", quests = "turnins", g
     trainers = "trainers", vendors = "vendors", shopping = "shopping" }
 local function Hidden(section) return db.hidden and db.hidden[section] end
 
-local function Header(key, text, count)
+-- Quest rewards, read from the quest log by quest ID: items to choose from, fixed items,
+-- money and XP. Cached a few seconds; not cached while item data is still loading.
+local Rewards = {} -- Read(questID), Icons(r), Tooltip(r); one table: the main chunk is at Lua's 200-local limit
+do
+    local cache = {}
+    local function pub(v) -- values the client marks secret are treated as unknown
+        if issecretvalue and issecretvalue(v) then return nil end
+        return v
+    end
+    local function item(name, icon, count, quality, usable, itemID)
+        name, itemID = pub(name), pub(itemID)
+        if itemID and not name and C_Item and C_Item.RequestLoadItemDataByID then C_Item.RequestLoadItemDataByID(itemID) end
+        return { name = name, icon = pub(icon) or 134400, count = pub(count) or 1, quality = pub(quality),
+            usable = pub(usable) ~= false, id = itemID }
+    end
+
+    Rewards.Read = function(q)
+        local c = cache[q]
+        if c and GetTime() - c.at < 5 then return c.r end
+        if not (GetNumQuestLogChoices and GetQuestLogChoiceInfo) then return nil end
+        local r = { choices = {}, items = {} }
+        local complete = true
+        local ok, n = pcall(GetNumQuestLogChoices, q, true)
+        for i = 1, (ok and pub(n) or 0) do
+            local it = item(GetQuestLogChoiceInfo(i, q))
+            if not it.name then complete = false end
+            r.choices[#r.choices + 1] = it
+        end
+        ok, n = pcall(GetNumQuestLogRewards or function() return 0 end, q)
+        for i = 1, (ok and pub(n) or 0) do
+            local it = item(GetQuestLogRewardInfo(i, q))
+            if not it.name then complete = false end
+            r.items[#r.items + 1] = it
+        end
+        r.money = GetQuestLogRewardMoney and pub(GetQuestLogRewardMoney(q)) or 0
+        r.xp = GetQuestLogRewardXP and pub(GetQuestLogRewardXP(q)) or 0
+        r.any = #r.choices > 0 or #r.items > 0 or (r.money or 0) > 0 or (r.xp or 0) > 0
+        if complete then cache[q] = { at = GetTime(), r = r } end
+        return r
+    end
+
+    local function icon(it)
+        local tint = it.usable and "255:255:255" or "110:110:110" -- greyed: you can't use it
+        return ("|T%s:14:14:0:0:64:64:5:59:5:59:%s|t"):format(it.icon, tint)
+    end
+
+    -- Short reward text for a list row: item icons, "1 of 3" for a choice, and the money.
+    Rewards.Icons = function(r)
+        if not (r and r.any) then return nil end
+        local parts = {}
+        if #r.choices > 0 then
+            local icons = {}
+            for i = 1, math.min(#r.choices, 4) do icons[i] = icon(r.choices[i]) end
+            parts[#parts + 1] = table.concat(icons)
+                .. (#r.choices > 1 and ("|cff888888 1 of " .. #r.choices .. "|r") or "")
+        end
+        if #r.items > 0 then
+            local icons = {}
+            for i = 1, math.min(#r.items, 3) do icons[i] = icon(r.items[i]) end
+            parts[#parts + 1] = table.concat(icons)
+        end
+        if (r.money or 0) > 0 then parts[#parts + 1] = ShortMoney(r.money) end
+        if #parts == 0 then return nil end
+        return table.concat(parts, "  ")
+    end
+
+    Rewards.Tooltip = function(r)
+        if not (r and r.any) then return end
+        GameTooltip:AddLine(" ")
+        GameTooltip:AddLine("Rewards", 1, 0.82, 0)
+        local function line(it)
+            local q = it.quality and ITEM_QUALITY_COLORS and ITEM_QUALITY_COLORS[it.quality]
+            local hex = (q and q.hex) or "|cffffffff"
+            local text = ("|T%s:16:16:0:0:64:64:5:59:5:59|t %s%s|r"):format(it.icon, hex, it.name or RETRIEVING_ITEM_INFO or "…")
+            if it.count and it.count > 1 then text = text .. " x" .. it.count end
+            if not it.usable then text = text .. "  |cffff5555can't use|r" end
+            GameTooltip:AddLine(text, 1, 1, 1)
+        end
+        if #r.choices > 0 then
+            if #r.choices > 1 then GameTooltip:AddLine("Choose one:", 0.7, 0.7, 0.7) end
+            for _, it in ipairs(r.choices) do line(it) end
+        end
+        if #r.items > 0 then
+            if #r.choices > 0 then GameTooltip:AddLine("You also get:", 0.7, 0.7, 0.7) end
+            for _, it in ipairs(r.items) do line(it) end
+        end
+        if (r.money or 0) > 0 then GameTooltip:AddLine(Money(r.money), 1, 1, 1) end
+        if (r.xp or 0) > 0 then GameTooltip:AddLine(("%d XP"):format(r.xp), 0.6, 0.6, 1) end
+    end
+
+    -- Money and XP for every quest in `list` together, for a section header.
+    Rewards.Totals = function(list)
+        local money, xp = 0, 0
+        for _, e in ipairs(list) do
+            local r = e.kind == "quest" and Rewards.Read(e.quest)
+            if r then money, xp = money + (r.money or 0), xp + (r.xp or 0) end
+        end
+        local parts = {}
+        if money > 0 then parts[#parts + 1] = ShortMoney(money) end
+        if xp > 0 then
+            parts[#parts + 1] = "|cff9999ff" .. (BreakUpLargeNumbers and BreakUpLargeNumbers(xp) or xp) .. " XP|r"
+        end
+        if #parts > 0 then return table.concat(parts, "  ") end
+    end
+end
+
+local function Header(key, text, count, extra)
     if SECTION[key] and Hidden(SECTION[key]) then return false end
-    model[#model + 1] = { header = true, key = key, text = text, count = count }
+    model[#model + 1] = { header = true, key = key, text = text, count = count, extra = extra }
     return not db.collapsed[key]
 end
 
@@ -1465,7 +1571,9 @@ local function BuildModel(cur)
         end
     end
     -- Turn-ins in this zone get their own section on top, so they are impossible to miss.
-    if #here > 0 and Header("questsHere", "|T" .. TURNIN_ICON .. ":14|t  Turn in here: " .. cur.name, #here) then
+    local function totals(list) return not Hidden("rewards") and Rewards.Totals(list) or nil end
+    if #here > 0 and Header("questsHere", "|T" .. TURNIN_ICON .. ":14|t  Turn in here: " .. cur.name, #here,
+        totals(here)) then
         for _, q in ipairs(here) do model[#model + 1] = q end
     end
     if cur and not Hidden("goals") then
@@ -1477,7 +1585,7 @@ local function BuildModel(cur)
             for _, g in ipairs(goals) do model[#model + 1] = g end
         end
     end
-    if Header("quests", #here > 0 and "Turn in elsewhere" or "Turn in", #other) then
+    if Header("quests", #here > 0 and "Turn in elsewhere" or "Turn in", #other, totals(other)) then
         for _, q in ipairs(other) do model[#model + 1] = q end
     end
     if not cur or (Hidden("trainers") and Hidden("vendors")) then return end
@@ -1555,6 +1663,7 @@ local function RowTooltip(row)
     elseif e.kind == "quest" then
         GameTooltip:AddLine(e.title)
         GameTooltip:AddLine("Turn in to " .. (e.who or "unknown"), 1, 1, 1)
+        if not Hidden("rewards") then Rewards.Tooltip(Rewards.Read(e.quest)) end
     elseif e.kind == "goal" then
         GameTooltip:AddLine(e.title)
         for _, ob in ipairs(e.objectives or {}) do
@@ -1705,6 +1814,9 @@ local function CreateRow(i)
     row.right:SetTextColor(0.8, 0.8, 0.8)
     row.header = Text(row, "GameFontNormal")
     row.header:SetPoint("BOTTOMLEFT", 2, 6)
+    row.header:SetPoint("RIGHT", -4, 0) -- long headers (reward totals) are cut, not drawn past the window
+    row.header:SetJustifyH("LEFT")
+    row.header:SetWordWrap(false)
     row.rule = row:CreateTexture(nil, "ARTWORK")
     row.rule:SetHeight(1)
     row.rule:SetPoint("BOTTOMLEFT", 0, 3)
@@ -1885,15 +1997,18 @@ local function Render()
                         row.header:SetTextColor(ar, ag, ab)
                         row.rule:SetColorTexture(ar, ag, ab, 0.35)
                     end
-                    row.header:SetText(arrow .. e.text .. (e.count and ("  |cff888888" .. e.count .. "|r") or ""))
+                    row.header:SetText(arrow .. e.text .. (e.count and ("  |cff888888" .. e.count .. "|r") or "")
+                        .. (e.extra and ("  |cff666666·|r  " .. e.extra) or ""))
                 elseif e.kind == "quest" then
                     local mark = (e.loc and e.loc.here) and ("|T" .. TURNIN_ICON .. ":14|t ") or ""
                     row.line1:SetText(mark .. QuestColor(e.level) .. "[" .. (e.level or "?") .. "]|r " .. e.title)
+                    local rw = not Hidden("rewards") and Rewards.Icons(Rewards.Read(e.quest))
+                    rw = rw and ("  " .. rw) or ""
                     if e.loc then
-                        row.line2:SetText((e.who or "?") .. " · " .. e.loc.zoneName)
+                        row.line2:SetText((e.who or "?") .. " · " .. e.loc.zoneName .. rw)
                         row.right:SetText(e.loc.here and FormatDist(e.loc) or ("|cff888888" .. e.loc.zoneName .. "|r"))
                     else
-                        row.line2:SetText((e.who or "Unknown NPC") .. " · location unknown")
+                        row.line2:SetText((e.who or "Unknown NPC") .. " · location unknown" .. rw)
                         row.right:SetText("")
                     end
                 elseif e.kind == "goal" then
@@ -2481,6 +2596,7 @@ local SECTIONS = {
     { key = "saved", label = "Saved quests" },
     { key = "shopping", label = "Shopping list" },
     { key = "turnins", label = "Quests to turn in" },
+    { key = "rewards", label = "Quest rewards" },
     { key = "goals", label = "Quest goals" },
     { key = "trainers", label = "Trainers" },
     { key = "vendors", label = "Recipes" },
